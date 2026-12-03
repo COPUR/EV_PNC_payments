@@ -37,14 +37,6 @@ curl -fsS http://localhost:8080/actuator/health/liveness
 curl -fsS http://localhost:8080/actuator/health/readiness
 ```
 
-Build and run with Docker:
-
-```bash
-./gradlew bootJar --no-daemon
-docker build -t ev-pnc-payments:local .
-docker run --rm -p 8080:8080 ev-pnc-payments:local
-```
-
 ## How to Test
 
 Run the full verification suite (Checkstyle lint, unit tests, and end-to-end walking skeleton smoke test):

@@ -7,6 +7,8 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -31,10 +33,12 @@ class PaymentsWalkingSkeletonSmokeTest {
             }) {
                 HttpRequest request = HttpRequest.newBuilder(
                     URI.create("http://localhost:" + port + path))
+                    .timeout(Duration.ofSeconds(5))
                     .GET()
                     .build();
                 HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
                 assertEquals(200, response.statusCode(), "Expected HTTP 200 from " + path);
+                assertTrue(response.body().contains("\"status\""), "Expected status field from " + path);
                 assertTrue(response.body().contains("\"UP\""), "Expected UP status from " + path);
             }
         }
@@ -49,10 +53,18 @@ class PaymentsWalkingSkeletonSmokeTest {
         var refunded = paymentSagaService.refund("pay-smoke-1");
         assertEquals(PaymentSagaService.PaymentState.REFUNDED, refunded.state());
 
-        long smokeEvents = paymentSagaService.outboxSnapshot().stream()
+        List<PaymentSagaService.PaymentState> smokeStates = paymentSagaService.outboxSnapshot().stream()
             .filter(event -> "pay-smoke-1".equals(event.partitionKey())
                 && "ev.payment.payment-state-changed.v1".equals(event.topic()))
-            .count();
-        assertEquals(3L, smokeEvents);
+            .map(PaymentSagaService.OutboxEvent::state)
+            .toList();
+        assertEquals(
+            List.of(
+                PaymentSagaService.PaymentState.AUTHORIZED,
+                PaymentSagaService.PaymentState.CAPTURED,
+                PaymentSagaService.PaymentState.REFUNDED
+            ),
+            smokeStates
+        );
     }
 }
