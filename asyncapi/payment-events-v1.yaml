@@ -1,0 +1,238 @@
+asyncapi: 3.0.0
+id: urn:com:evpnc:payments:payment-events:v1
+info:
+  title: EV PnC Contract Wallet & Payment Saga Events
+  version: 1.0.0
+  description: |
+    Canonical AsyncAPI 3.0.0 specification for outbox-published domain events emitted by `EV_PNC_payments`.
+    Follows `ADR-0010` topic naming/CloudEvents headers, `ADR-0011` transactional outbox + DLT semantics,
+    and `ADR-0013` pseudonymous-only payload guarantees.
+  contact:
+    name: PAY Payments Squad
+    url: https://github.com/COPUR/EV_PNC_payments
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0
+defaultContentType: application/json
+servers:
+  evpncProdKafka:
+    host: kafka.payments.evpnc.example:9093
+    protocol: kafka-secure
+    description: Apache Kafka 4.x KRaft cluster (`RF=3`, `min.insync.replicas=2`).
+channels:
+  walletStateChanged:
+    address: ev.payment.wallet-state-changed.v1
+    title: Consented Contract Wallet Lifecycle Events
+    description: Compacted topic keyed by `walletId` carrying activation and immediate revocation facts.
+    messages:
+      ContractWalletActivated:
+        $ref: '#/components/messages/ContractWalletActivated'
+      ContractWalletRevoked:
+        $ref: '#/components/messages/ContractWalletRevoked'
+    bindings:
+      kafka:
+        topic: ev.payment.wallet-state-changed.v1
+        partitions: 6
+        replicas: 3
+        topicConfiguration:
+          cleanup.policy: [compact]
+          min.insync.replicas: 2
+        bindingVersion: 0.5.0
+  paymentStateChanged:
+    address: ev.payment.payment-state-changed.v1
+    title: Payment Pre-Auth, Capture, Release & Compensation Events
+    description: Compacted topic keyed by `paymentId` (OCPI `authorization_reference`) carrying saga transitions.
+    messages:
+      PaymentPreAuthorized:
+        $ref: '#/components/messages/PaymentPreAuthorized'
+      PaymentCaptured:
+        $ref: '#/components/messages/PaymentCaptured'
+      PaymentPreAuthReleased:
+        $ref: '#/components/messages/PaymentPreAuthReleased'
+      PaymentCaptureCompensated:
+        $ref: '#/components/messages/PaymentCaptureCompensated'
+      PaymentRefunded:
+        $ref: '#/components/messages/PaymentRefunded'
+    bindings:
+      kafka:
+        topic: ev.payment.payment-state-changed.v1
+        partitions: 6
+        replicas: 3
+        topicConfiguration:
+          cleanup.policy: [compact]
+          min.insync.replicas: 2
+        bindingVersion: 0.5.0
+  paymentStateChangedDlt:
+    address: ev.payment.payment-state-changed.v1.payments.dlt
+    title: Payment Saga Dead-Letter Topic
+    description: Poison-pill and exhausted-retry dead-letter channel per `ADR-0011`.
+    messages:
+      PaymentCaptureCompensated:
+        $ref: '#/components/messages/PaymentCaptureCompensated'
+operations:
+  publishWalletStateChanged:
+    action: send
+    channel:
+      $ref: '#/channels/walletStateChanged'
+    messages:
+      - $ref: '#/channels/walletStateChanged/messages/ContractWalletActivated'
+      - $ref: '#/channels/walletStateChanged/messages/ContractWalletRevoked'
+  publishPaymentStateChanged:
+    action: send
+    channel:
+      $ref: '#/channels/paymentStateChanged'
+    messages:
+      - $ref: '#/channels/paymentStateChanged/messages/PaymentPreAuthorized'
+      - $ref: '#/channels/paymentStateChanged/messages/PaymentCaptured'
+      - $ref: '#/channels/paymentStateChanged/messages/PaymentPreAuthReleased'
+      - $ref: '#/channels/paymentStateChanged/messages/PaymentCaptureCompensated'
+      - $ref: '#/channels/paymentStateChanged/messages/PaymentRefunded'
+components:
+  messages:
+    ContractWalletActivated:
+      name: ContractWalletActivated
+      title: Contract Wallet Activated
+      headers:
+        $ref: '#/components/schemas/CloudEventHeaders'
+      payload:
+        $ref: '#/components/schemas/WalletEventPayload'
+    ContractWalletRevoked:
+      name: ContractWalletRevoked
+      title: Contract Wallet Revoked
+      headers:
+        $ref: '#/components/schemas/CloudEventHeaders'
+      payload:
+        $ref: '#/components/schemas/WalletEventPayload'
+    PaymentPreAuthorized:
+      name: PaymentPreAuthorized
+      title: Payment Pre-Authorized
+      headers:
+        $ref: '#/components/schemas/CloudEventHeaders'
+      payload:
+        $ref: '#/components/schemas/PaymentEventPayload'
+    PaymentCaptured:
+      name: PaymentCaptured
+      title: Payment Captured from CDR
+      headers:
+        $ref: '#/components/schemas/CloudEventHeaders'
+      payload:
+        $ref: '#/components/schemas/PaymentEventPayload'
+    PaymentPreAuthReleased:
+      name: PaymentPreAuthReleased
+      title: Pre-Authorization Hold Released
+      headers:
+        $ref: '#/components/schemas/CloudEventHeaders'
+      payload:
+        $ref: '#/components/schemas/PaymentEventPayload'
+    PaymentCaptureCompensated:
+      name: PaymentCaptureCompensated
+      title: Capture Failed — Pre-Auth Released & Dunning Triggered
+      headers:
+        $ref: '#/components/schemas/CloudEventHeaders'
+      payload:
+        $ref: '#/components/schemas/PaymentEventPayload'
+    PaymentRefunded:
+      name: PaymentRefunded
+      title: Captured Payment Refunded
+      headers:
+        $ref: '#/components/schemas/CloudEventHeaders'
+      payload:
+        $ref: '#/components/schemas/PaymentEventPayload'
+  schemas:
+    CloudEventHeaders:
+      type: object
+      additionalProperties: false
+      required:
+        - ce_id
+        - ce_specversion
+        - ce_type
+        - ce_source
+        - ce_time
+        - ce_subject
+        - traceparent
+        - correlationid
+        - mandateid
+        - dataclass
+        - tenant_id
+      properties:
+        ce_id:
+          type: string
+          format: uuid
+        ce_specversion:
+          type: string
+          const: '1.0'
+        ce_type:
+          type: string
+          enum:
+            - ev.payment.contract-wallet-activated.v1
+            - ev.payment.contract-wallet-revoked.v1
+            - ev.payment.payment-pre-authorized.v1
+            - ev.payment.payment-captured.v1
+            - ev.payment.payment-pre-auth-released.v1
+            - ev.payment.payment-capture-compensated.v1
+            - ev.payment.payment-refunded.v1
+        ce_source:
+          type: string
+          const: urn:evpnc:service:payments
+        ce_time:
+          type: string
+          format: date-time
+        ce_subject:
+          type: string
+        traceparent:
+          type: string
+          pattern: '^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$'
+        correlationid:
+          type: string
+        mandateid:
+          type: string
+        dataclass:
+          type: string
+          const: pseudonymous
+        tenant_id:
+          type: string
+    WalletEventPayload:
+      type: object
+      additionalProperties: false
+      required: [walletId, contractId, vehicleRef, driverRef, status, perTxCapMinor, dailyCapMinor, currency]
+      properties:
+        walletId:
+          type: string
+        contractId:
+          type: string
+        vehicleRef:
+          type: string
+        driverRef:
+          type: string
+        status:
+          type: string
+          enum: [ACTIVE, REVOKED]
+        perTxCapMinor:
+          type: integer
+          format: int64
+        dailyCapMinor:
+          type: integer
+          format: int64
+        currency:
+          type: string
+    PaymentEventPayload:
+      type: object
+      additionalProperties: false
+      required: [paymentId, walletId, state, minorAmount, currency, dunningRequired]
+      properties:
+        paymentId:
+          type: string
+        walletId:
+          type: string
+        state:
+          type: string
+          enum: [AUTHORIZED, CAPTURED, RELEASED, COMPENSATED_RELEASED, REFUNDED]
+        minorAmount:
+          type: integer
+          format: int64
+        currency:
+          type: string
+        dunningRequired:
+          type: boolean
+        compensationReason:
+          type: [string, 'null']
