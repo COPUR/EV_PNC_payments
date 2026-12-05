@@ -226,7 +226,7 @@ components:
           type: string
         state:
           type: string
-          enum: [AUTHORIZED, CAPTURED, RELEASED, COMPENSATED_RELEASED, REFUNDED]
+          enum: [AUTHORIZED, CAPTURED, RELEASED, COMPENSATED_RELEASED, COMPENSATION_FAILED, REFUNDED]
         minorAmount:
           type: integer
           format: int64

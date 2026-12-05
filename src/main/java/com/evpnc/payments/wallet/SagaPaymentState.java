@@ -5,5 +5,6 @@ public enum SagaPaymentState {
     CAPTURED,
     RELEASED,
     COMPENSATED_RELEASED,
+    COMPENSATION_FAILED,
     REFUNDED
 }

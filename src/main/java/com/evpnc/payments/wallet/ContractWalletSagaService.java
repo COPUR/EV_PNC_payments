@@ -12,6 +12,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 
 /**
  * Consented EV Plug&Charge contract wallet, spend cap enforcer, and PSP saga orchestrator (EV-19 / EV-08).
@@ -23,6 +25,9 @@ public class ContractWalletSagaService {
     private static final String TOPIC_PAYMENT_EVENTS = "ev.payment.payment-state-changed.v1";
     private static final String SOURCE_PAYMENTS = "urn:evpnc:service:payments";
     private static final long IDEMPOTENCY_TTL_SECONDS = 86_400L;
+    private static final int MAX_REASON_LENGTH = 160;
+    private static final String ZERO_TRACE_ID = "00000000000000000000000000000000";
+    private static final String ZERO_PARENT_ID = "0000000000000000";
 
     public record RegisterWalletCommand(
         String walletId,
@@ -60,11 +65,17 @@ public class ContractWalletSagaService {
     public record RefundCommand(String reason) {
     }
 
-    private record IdempotencyEntry(Object fingerprint, Object response, Instant expiresAt) {
+    private record IdempotencyEntry(
+        Object fingerprint,
+        Object response,
+        RuntimeException failure,
+        Instant expiresAt
+    ) {
     }
 
     private final PspGatewayPort pspGateway;
     private final Clock clock;
+    private final ObjectMapper objectMapper;
     private final Map<String, ContractWallet> wallets = new ConcurrentHashMap<>();
     private final Map<String, PaymentHoldRecord> payments = new ConcurrentHashMap<>();
     private final Map<String, IdempotencyEntry> idempotencyStore = new ConcurrentHashMap<>();
@@ -72,8 +83,13 @@ public class ContractWalletSagaService {
 
     @Autowired
     public ContractWalletSagaService(PspGatewayPort pspGateway, Clock clock) {
+        this(pspGateway, clock, JsonMapper.builder().build());
+    }
+
+    public ContractWalletSagaService(PspGatewayPort pspGateway, Clock clock, ObjectMapper objectMapper) {
         this.pspGateway = Objects.requireNonNull(pspGateway, "pspGateway must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
+        this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper must not be null");
     }
 
     public synchronized CommandOutcome<ContractWalletView> registerWallet(
@@ -124,7 +140,7 @@ public class ContractWalletSagaService {
             now
         );
         ContractWalletView view = ContractWalletView.from(wallet, 0L);
-        idempotencyStore.put(idemKey, new IdempotencyEntry(cmd, view, now.plusSeconds(IDEMPOTENCY_TTL_SECONDS)));
+        storeSuccessIdempotency(idemKey, cmd, view, now);
         return new CommandOutcome<>(view, false);
     }
 
@@ -192,7 +208,7 @@ public class ContractWalletSagaService {
             LocalDate.ofInstant(now, ZoneOffset.UTC)
         );
         ContractWalletView view = ContractWalletView.from(updated, spentToday);
-        idempotencyStore.put(idemKey, new IdempotencyEntry(cmd, view, now.plusSeconds(IDEMPOTENCY_TTL_SECONDS)));
+        storeSuccessIdempotency(idemKey, cmd, view, now);
         return new CommandOutcome<>(view, false);
     }
 
@@ -260,7 +276,7 @@ public class ContractWalletSagaService {
             cmd.preAuthMinor(),
             now
         );
-        idempotencyStore.put(idemKey, new IdempotencyEntry(cmd, hold, now.plusSeconds(IDEMPOTENCY_TTL_SECONDS)));
+        storeSuccessIdempotency(idemKey, cmd, hold, now);
         return new CommandOutcome<>(hold, false);
     }
 
@@ -300,7 +316,23 @@ public class ContractWalletSagaService {
         try {
             pspGateway.capture(paymentId, cur.pspReference(), cmd.finalCdrMinor(), cur.currency());
         } catch (PspGatewayException ex) {
-            pspGateway.release(paymentId, cur.pspReference(), "capture_failed:" + ex.getMessage());
+            String captureReason = sanitizeReason(ex.getMessage(), "psp_capture_failed");
+            SagaPaymentState compensatedState = SagaPaymentState.COMPENSATED_RELEASED;
+            String compensationReason = captureReason;
+            String exceptionMessage =
+                "PSP capture failed (" + captureReason + "); pre-auth released and dunning queued";
+            try {
+                pspGateway.release(paymentId, cur.pspReference(), "capture_failed:" + captureReason);
+            } catch (RuntimeException releaseEx) {
+                compensatedState = SagaPaymentState.COMPENSATION_FAILED;
+                String releaseReason = sanitizeReason(releaseEx.getMessage(), "psp_release_failed");
+                compensationReason = sanitizeReason(
+                    captureReason + "; release_failed:" + releaseReason,
+                    "psp_capture_and_release_failed"
+                );
+                exceptionMessage =
+                    "PSP capture failed (" + compensationReason + "); release compensation failed and dunning queued";
+            }
             PaymentHoldRecord compensated = new PaymentHoldRecord(
                 cur.paymentId(),
                 cur.tenantId(),
@@ -312,10 +344,10 @@ public class ContractWalletSagaService {
                 cur.preAuthMinor(),
                 0L,
                 cur.currency(),
-                SagaPaymentState.COMPENSATED_RELEASED,
+                compensatedState,
                 cur.pspReference(),
                 true,
-                ex.getMessage(),
+                compensationReason,
                 cur.occurredDayUtc(),
                 now
             );
@@ -328,9 +360,12 @@ public class ContractWalletSagaService {
                 0L,
                 now
             );
-            throw new CaptureCompensatedException(
-                "PSP capture failed (" + ex.getMessage() + "); pre-auth released and dunning queued"
+            CaptureCompensatedException failure = new CaptureCompensatedException(exceptionMessage);
+            idempotencyStore.put(
+                idemKey,
+                new IdempotencyEntry(cmd, null, failure, now.plusSeconds(IDEMPOTENCY_TTL_SECONDS))
             );
+            throw failure;
         }
 
         PaymentHoldRecord captured = new PaymentHoldRecord(
@@ -360,7 +395,7 @@ public class ContractWalletSagaService {
             cmd.finalCdrMinor(),
             now
         );
-        idempotencyStore.put(idemKey, new IdempotencyEntry(cmd, captured, now.plusSeconds(IDEMPOTENCY_TTL_SECONDS)));
+        storeSuccessIdempotency(idemKey, cmd, captured, now);
         return new CommandOutcome<>(captured, false);
     }
 
@@ -413,7 +448,7 @@ public class ContractWalletSagaService {
             0L,
             now
         );
-        idempotencyStore.put(idemKey, new IdempotencyEntry(cmd, released, now.plusSeconds(IDEMPOTENCY_TTL_SECONDS)));
+        storeSuccessIdempotency(idemKey, cmd, released, now);
         return new CommandOutcome<>(released, false);
     }
 
@@ -466,7 +501,7 @@ public class ContractWalletSagaService {
             cur.settledMinor(),
             now
         );
-        idempotencyStore.put(idemKey, new IdempotencyEntry(cmd, refunded, now.plusSeconds(IDEMPOTENCY_TTL_SECONDS)));
+        storeSuccessIdempotency(idemKey, cmd, refunded, now);
         return new CommandOutcome<>(refunded, false);
     }
 
@@ -485,7 +520,17 @@ public class ContractWalletSagaService {
         if (!Objects.equals(existing.fingerprint(), fingerprint)) {
             throw new WalletConflictException("Idempotency-Key already used with a different request payload");
         }
+        if (existing.failure() != null) {
+            throw existing.failure();
+        }
         return type.cast(existing.response());
+    }
+
+    private void storeSuccessIdempotency(String scopeKey, Object fingerprint, Object response, Instant now) {
+        idempotencyStore.put(
+            scopeKey,
+            new IdempotencyEntry(fingerprint, response, null, now.plusSeconds(IDEMPOTENCY_TTL_SECONDS))
+        );
     }
 
     private ContractWallet requireWallet(String tenantId, String walletId) {
@@ -554,14 +599,21 @@ public class ContractWalletSagaService {
         Instant now
     ) {
         CloudEventHeaders headers = buildHeaders(meta, wallet.walletId(), wallet.mandateId(), ceType, now);
+        WalletEventPayload payload = new WalletEventPayload(
+            wallet.walletId(),
+            wallet.contractId(),
+            wallet.vehicleRef(),
+            wallet.driverRef(),
+            wallet.status(),
+            wallet.perTxCapMinor(),
+            wallet.dailyCapMinor(),
+            wallet.currency()
+        );
         outbox.add(new OutboxEventRecord(
             TOPIC_WALLET_EVENTS,
             wallet.walletId(),
             eventType,
-            wallet.dailyCapMinor(),
-            wallet.currency(),
-            false,
-            null,
+            objectMapper.writeValueAsString(payload),
             headers
         ));
     }
@@ -575,14 +627,20 @@ public class ContractWalletSagaService {
         Instant now
     ) {
         CloudEventHeaders headers = buildHeaders(meta, hold.paymentId(), hold.mandateId(), ceType, now);
+        PaymentEventPayload payload = new PaymentEventPayload(
+            hold.paymentId(),
+            hold.walletId(),
+            hold.state(),
+            minorAmount,
+            hold.currency(),
+            hold.dunningRequired(),
+            hold.compensationReason()
+        );
         outbox.add(new OutboxEventRecord(
             TOPIC_PAYMENT_EVENTS,
             hold.paymentId(),
             eventType,
-            minorAmount,
-            hold.currency(),
-            hold.dunningRequired(),
-            hold.compensationReason(),
+            objectMapper.writeValueAsString(payload),
             headers
         ));
     }
@@ -594,7 +652,7 @@ public class ContractWalletSagaService {
         String ceType,
         Instant now
     ) {
-        String traceparent = (meta.traceparent() != null && !meta.traceparent().isBlank())
+        String traceparent = isValidNonZeroTraceparent(meta.traceparent())
             ? meta.traceparent()
             : generateTraceparent();
         String correlationId = (meta.requestId() != null && !meta.requestId().isBlank())
@@ -613,6 +671,30 @@ public class ContractWalletSagaService {
             "pseudonymous",
             meta.tenantId()
         );
+    }
+
+    private static boolean isValidNonZeroTraceparent(String traceparent) {
+        if (traceparent == null || traceparent.isBlank()) {
+            return false;
+        }
+        String[] parts = traceparent.split("-");
+        if (parts.length != 4) {
+            return false;
+        }
+        return !ZERO_TRACE_ID.equals(parts[1]) && !ZERO_PARENT_ID.equals(parts[2]);
+    }
+
+    private static String sanitizeReason(String raw, String fallback) {
+        if (raw == null) {
+            return fallback;
+        }
+        String cleaned = raw.replaceAll("[\\r\\n\\t]+", " ")
+            .replaceAll("[^\\x20-\\x7E]", "")
+            .trim();
+        if (cleaned.isEmpty()) {
+            return fallback;
+        }
+        return cleaned.length() <= MAX_REASON_LENGTH ? cleaned : cleaned.substring(0, MAX_REASON_LENGTH);
     }
 
     private static String generateTraceparent() {

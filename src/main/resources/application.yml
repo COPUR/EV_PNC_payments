@@ -1,6 +1,9 @@
 spring:
   application:
     name: ev-pnc-payments
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: true
   threads:
     virtual:
       enabled: true

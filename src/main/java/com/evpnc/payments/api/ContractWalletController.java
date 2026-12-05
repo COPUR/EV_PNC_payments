@@ -13,6 +13,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -35,6 +36,8 @@ public class ContractWalletController {
     private static final Pattern TRACEPARENT_PATTERN = Pattern.compile(
         "^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$"
     );
+    private static final String ZERO_TRACE_ID = "00000000000000000000000000000000";
+    private static final String ZERO_PARENT_ID = "0000000000000000";
 
     private final ContractWalletSagaService walletService;
 
@@ -47,6 +50,8 @@ public class ContractWalletController {
         consumes = MediaType.APPLICATION_JSON_VALUE,
         produces = MediaType.APPLICATION_JSON_VALUE
     )
+    @PreAuthorize("hasAnyRole('PAYMENTS_ADMIN', 'WALLET_WRITER', 'ADMIN')"
+        + " or hasAuthority('SCOPE_payments:wallet:write')")
     public ResponseEntity<ContractWalletView> registerWallet(
         @RequestHeader("X-Tenant-Id") String tenantId,
         @RequestHeader("Idempotency-Key") String idempotencyKey,
@@ -63,6 +68,8 @@ public class ContractWalletController {
     }
 
     @GetMapping(path = "/contract-wallets/{walletId}", produces = MediaType.APPLICATION_JSON_VALUE)
+    @PreAuthorize("hasAnyRole('PAYMENTS_READER', 'PAYMENTS_ADMIN', 'WALLET_WRITER', 'CPO_OPERATOR', 'ADMIN')"
+        + " or hasAuthority('SCOPE_payments:wallet:read')")
     public ResponseEntity<ContractWalletView> getWallet(
         @PathVariable("walletId") String walletId,
         @RequestHeader("X-Tenant-Id") String tenantId,
@@ -82,6 +89,8 @@ public class ContractWalletController {
         consumes = MediaType.APPLICATION_JSON_VALUE,
         produces = MediaType.APPLICATION_JSON_VALUE
     )
+    @PreAuthorize("hasAnyRole('PAYMENTS_ADMIN', 'WALLET_WRITER', 'ADMIN')"
+        + " or hasAuthority('SCOPE_payments:wallet:write')")
     public ResponseEntity<ContractWalletView> revokeWallet(
         @PathVariable("walletId") String walletId,
         @RequestHeader("X-Tenant-Id") String tenantId,
@@ -103,6 +112,8 @@ public class ContractWalletController {
         consumes = MediaType.APPLICATION_JSON_VALUE,
         produces = MediaType.APPLICATION_JSON_VALUE
     )
+    @PreAuthorize("hasAnyRole('CPO_OPERATOR', 'PAYMENTS_ADMIN', 'ADMIN')"
+        + " or hasAuthority('SCOPE_payments:saga:write')")
     public ResponseEntity<PaymentsDtos.PaymentTransactionResponse> preAuthorize(
         @PathVariable("walletId") String walletId,
         @RequestHeader("X-Tenant-Id") String tenantId,
@@ -121,6 +132,8 @@ public class ContractWalletController {
     }
 
     @GetMapping(path = "/payments/{paymentId}", produces = MediaType.APPLICATION_JSON_VALUE)
+    @PreAuthorize("hasAnyRole('PAYMENTS_READER', 'PAYMENTS_ADMIN', 'CPO_OPERATOR', 'ADMIN')"
+        + " or hasAuthority('SCOPE_payments:saga:read')")
     public ResponseEntity<PaymentsDtos.PaymentTransactionResponse> getPayment(
         @PathVariable("paymentId") String paymentId,
         @RequestHeader("X-Tenant-Id") String tenantId,
@@ -140,6 +153,8 @@ public class ContractWalletController {
         consumes = MediaType.APPLICATION_JSON_VALUE,
         produces = MediaType.APPLICATION_JSON_VALUE
     )
+    @PreAuthorize("hasAnyRole('CPO_OPERATOR', 'PAYMENTS_ADMIN', 'ADMIN')"
+        + " or hasAuthority('SCOPE_payments:saga:write')")
     public ResponseEntity<PaymentsDtos.PaymentTransactionResponse> captureFromCdr(
         @PathVariable("paymentId") String paymentId,
         @RequestHeader("X-Tenant-Id") String tenantId,
@@ -162,6 +177,8 @@ public class ContractWalletController {
         consumes = MediaType.APPLICATION_JSON_VALUE,
         produces = MediaType.APPLICATION_JSON_VALUE
     )
+    @PreAuthorize("hasAnyRole('CPO_OPERATOR', 'PAYMENTS_ADMIN', 'ADMIN')"
+        + " or hasAuthority('SCOPE_payments:saga:write')")
     public ResponseEntity<PaymentsDtos.PaymentTransactionResponse> releasePreAuthorization(
         @PathVariable("paymentId") String paymentId,
         @RequestHeader("X-Tenant-Id") String tenantId,
@@ -184,6 +201,8 @@ public class ContractWalletController {
         consumes = MediaType.APPLICATION_JSON_VALUE,
         produces = MediaType.APPLICATION_JSON_VALUE
     )
+    @PreAuthorize("hasAnyRole('PAYMENTS_ADMIN', 'ADMIN')"
+        + " or hasAuthority('SCOPE_payments:refund:write')")
     public ResponseEntity<PaymentsDtos.PaymentTransactionResponse> refundPayment(
         @PathVariable("paymentId") String paymentId,
         @RequestHeader("X-Tenant-Id") String tenantId,
@@ -202,6 +221,8 @@ public class ContractWalletController {
     }
 
     @GetMapping(path = "/payments/outbox", produces = MediaType.APPLICATION_JSON_VALUE)
+    @PreAuthorize("hasAnyRole('PAYMENTS_READER', 'PAYMENTS_ADMIN', 'AUDITOR', 'ADMIN')"
+        + " or hasAuthority('SCOPE_payments:outbox:read')")
     public ResponseEntity<PaymentsDtos.OutboxSnapshotResponse> listOutboxEvents(
         @RequestHeader("X-Tenant-Id") String tenantId,
         @RequestHeader(value = "X-Request-ID", required = false) String requestId,
@@ -251,7 +272,12 @@ public class ContractWalletController {
         if (traceparent == null || traceparent.isBlank()) {
             return null;
         }
-        return requirePattern(traceparent, TRACEPARENT_PATTERN, "traceparent");
+        String valid = requirePattern(traceparent, TRACEPARENT_PATTERN, "traceparent");
+        String[] parts = valid.split("-");
+        if (ZERO_TRACE_ID.equals(parts[1]) || ZERO_PARENT_ID.equals(parts[2])) {
+            throw new IllegalArgumentException("traceparent must not have all-zero trace-id or parent-id");
+        }
+        return valid;
     }
 
     private static String requirePattern(String value, Pattern pattern, String name) {

@@ -14,16 +14,21 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.context.annotation.Import;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@Import(TestSecuritySupport.TestJwtKeyConfig.class)
 class ContractWalletCompensationIntegrationTest {
 
     private static final String TRACEPARENT = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
     private static final String TENANT = "cpo-comp-01";
+    private static final String CLIENT_DN = "CN=evpnc-comp-gw,O=EVPnC,C=AE";
 
     @LocalServerPort
     private int port;
@@ -97,6 +102,8 @@ class ContractWalletCompensationIntegrationTest {
     ) throws Exception {
         HttpRequest req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
             .timeout(Duration.ofSeconds(5))
+            .header("Authorization", adminJwt())
+            .header("X-Client-Cert-DN", CLIENT_DN)
             .header("X-Tenant-Id", TENANT)
             .header("Idempotency-Key", idemKey)
             .header("traceparent", TRACEPARENT)
@@ -109,9 +116,17 @@ class ContractWalletCompensationIntegrationTest {
     private HttpResponse<String> getJson(HttpClient client, String path) throws Exception {
         HttpRequest req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
             .timeout(Duration.ofSeconds(5))
+            .header("Authorization", adminJwt())
+            .header("X-Client-Cert-DN", CLIENT_DN)
             .header("X-Tenant-Id", TENANT)
             .GET()
             .build();
         return client.send(req, HttpResponse.BodyHandlers.ofString());
+    }
+
+    private static String adminJwt() {
+        return TestSecuritySupport.signedBearerToken(
+            "comp-admin", List.of("PAYMENTS_ADMIN"), List.of(), TENANT, null, Instant.now().plusSeconds(3600)
+        );
     }
 }

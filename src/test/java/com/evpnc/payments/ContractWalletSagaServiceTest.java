@@ -34,6 +34,9 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 
 class ContractWalletSagaServiceTest {
 
@@ -41,6 +44,7 @@ class ContractWalletSagaServiceTest {
     private static final String TENANT_B = "cpo-tr-02";
     private static final String TRACE = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
     private static final Instant T0 = Instant.parse("2026-12-05T10:00:00Z");
+    private static final ObjectMapper MAPPER = JsonMapper.builder().build();
 
     @Test
     void registerWalletIdempotentlyAndEmitCloudEventsOutbox() {
@@ -273,7 +277,65 @@ class ContractWalletSagaServiceTest {
         OutboxEventRecord lastEvent = service.outboxSnapshot(TENANT_A)
             .get(service.outboxSnapshot(TENANT_A).size() - 1);
         assertEquals("ev.payment.payment-capture-compensated.v1", lastEvent.headers().ceType());
-        assertTrue(lastEvent.dunningRequired());
+        JsonNode payload = MAPPER.readTree(lastEvent.payloadJson());
+        assertEquals("COMPENSATED_RELEASED", payload.get("state").asString());
+        assertTrue(payload.get("dunningRequired").asBoolean());
+
+        // Retrying the 502 capture with identical Idempotency-Key + payload replays 502 instead of 409
+        CaptureCompensatedException replayedEx = assertThrows(CaptureCompensatedException.class,
+            () -> service.captureFromCdr(meta(TENANT_A, "idem-cap-fail"), "pay-comp",
+                new CaptureCdrCommand("cdr-comp", 7_500L)));
+        assertEquals(ex.getMessage(), replayedEx.getMessage());
+        assertEquals(1, releaseCalls.get());
+
+        // Retrying the same Idempotency-Key with a different payload still fails with 409 Conflict
+        assertThrows(WalletConflictException.class,
+            () -> service.captureFromCdr(meta(TENANT_A, "idem-cap-fail"), "pay-comp",
+                new CaptureCdrCommand("cdr-comp-diff", 7_500L)));
+    }
+
+    @Test
+    void releaseFailureDuringCaptureCompensationTransitionsToCompensationFailedWithoutStrandingHold() {
+        PspGatewayPort psp = new StubPspGatewayAdapter() {
+            @Override
+            public String capture(String paymentId, String pspReference, long finalMinor, String currency) {
+                throw new PspGatewayException("capture_timeout\nsecret_line");
+            }
+
+            @Override
+            public void release(String paymentId, String pspReference, String reason) {
+                throw new PspGatewayException("release_unavailable\r\nextra");
+            }
+        };
+
+        var service = new ContractWalletSagaService(psp, fixedClock(T0));
+        service.registerWallet(meta(TENANT_A, "idem-wlt-relfail"),
+            defaultRegisterCmd("wlt-relfail", 10_000L, 25_000L, null));
+        service.preAuthorize(meta(TENANT_A, "idem-pre-relfail"), "wlt-relfail",
+            new PreAuthCommand("pay-relfail", "mnd-100", "sess-rf", 8_000L, "TRY"));
+
+        CaptureCompensatedException first = assertThrows(CaptureCompensatedException.class,
+            () -> service.captureFromCdr(meta(TENANT_A, "idem-cap-relfail"), "pay-relfail",
+                new CaptureCdrCommand("cdr-relfail", 7_000L)));
+        assertFalse(first.getMessage().contains("\n"));
+
+        PaymentHoldRecord record = service.getPayment(TENANT_A, "pay-relfail");
+        assertEquals(SagaPaymentState.COMPENSATION_FAILED, record.state());
+        assertTrue(record.dunningRequired());
+        assertFalse(record.compensationReason().contains("\n"));
+        assertFalse(record.compensationReason().contains("\r"));
+        assertEquals(0L, service.getWallet(TENANT_A, "wlt-relfail").dailySpentMinor());
+
+        OutboxEventRecord lastEvent = service.outboxSnapshot(TENANT_A)
+            .get(service.outboxSnapshot(TENANT_A).size() - 1);
+        JsonNode payload = MAPPER.readTree(lastEvent.payloadJson());
+        assertEquals("COMPENSATION_FAILED", payload.get("state").asString());
+        assertTrue(payload.get("dunningRequired").asBoolean());
+
+        CaptureCompensatedException replayed = assertThrows(CaptureCompensatedException.class,
+            () -> service.captureFromCdr(meta(TENANT_A, "idem-cap-relfail"), "pay-relfail",
+                new CaptureCdrCommand("cdr-relfail", 7_000L)));
+        assertEquals(first.getMessage(), replayed.getMessage());
     }
 
     @Test

@@ -8,14 +8,20 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.context.annotation.Import;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@Import(TestSecuritySupport.TestJwtKeyConfig.class)
 class PaymentsWalkingSkeletonSmokeTest {
 
     private static final String TRACEPARENT = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    private static final String TENANT = "cpo-e2e-01";
+    private static final String CLIENT_DN = "CN=evpnc-e2e-gw,O=EVPnC,C=AE";
 
     @LocalServerPort
     private int port;
@@ -95,6 +101,8 @@ class PaymentsWalkingSkeletonSmokeTest {
             .timeout(Duration.ofSeconds(5))
             .GET();
         if (tenant != null) {
+            builder.header("Authorization", adminJwt());
+            builder.header("X-Client-Cert-DN", CLIENT_DN);
             builder.header("X-Tenant-Id", tenant);
         }
         return client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
@@ -108,7 +116,9 @@ class PaymentsWalkingSkeletonSmokeTest {
     ) throws Exception {
         HttpRequest request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
             .timeout(Duration.ofSeconds(5))
-            .header("X-Tenant-Id", "cpo-e2e-01")
+            .header("Authorization", adminJwt())
+            .header("X-Client-Cert-DN", CLIENT_DN)
+            .header("X-Tenant-Id", TENANT)
             .header("Idempotency-Key", idempotencyKey)
             .header("X-Request-ID", "req-e2e-100")
             .header("traceparent", TRACEPARENT)
@@ -116,5 +126,11 @@ class PaymentsWalkingSkeletonSmokeTest {
             .POST(HttpRequest.BodyPublishers.ofString(body))
             .build();
         return client.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    private static String adminJwt() {
+        return TestSecuritySupport.signedBearerToken(
+            "smoke-admin", List.of("PAYMENTS_ADMIN"), List.of(), TENANT, null, Instant.now().plusSeconds(3600)
+        );
     }
 }

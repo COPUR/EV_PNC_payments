@@ -66,6 +66,10 @@ paths:
                 $ref: '#/components/schemas/ContractWalletResponse'
         '400':
           $ref: '#/components/responses/Problem400'
+        '401':
+          $ref: '#/components/responses/Problem401'
+        '403':
+          $ref: '#/components/responses/Problem403'
         '409':
           $ref: '#/components/responses/Problem409'
   /v1/contract-wallets/{walletId}:
@@ -87,6 +91,10 @@ paths:
                 $ref: '#/components/schemas/ContractWalletResponse'
         '400':
           $ref: '#/components/responses/Problem400'
+        '401':
+          $ref: '#/components/responses/Problem401'
+        '403':
+          $ref: '#/components/responses/Problem403'
         '404':
           $ref: '#/components/responses/Problem404'
   /v1/contract-wallets/{walletId}/revoke:
@@ -115,6 +123,10 @@ paths:
                 $ref: '#/components/schemas/ContractWalletResponse'
         '400':
           $ref: '#/components/responses/Problem400'
+        '401':
+          $ref: '#/components/responses/Problem401'
+        '403':
+          $ref: '#/components/responses/Problem403'
         '404':
           $ref: '#/components/responses/Problem404'
         '409':
@@ -151,6 +163,8 @@ paths:
                 $ref: '#/components/schemas/PaymentTransactionResponse'
         '400':
           $ref: '#/components/responses/Problem400'
+        '401':
+          $ref: '#/components/responses/Problem401'
         '403':
           $ref: '#/components/responses/Problem403'
         '404':
@@ -159,6 +173,8 @@ paths:
           $ref: '#/components/responses/Problem409'
         '422':
           $ref: '#/components/responses/Problem422'
+        '502':
+          $ref: '#/components/responses/Problem502'
   /v1/payments/{paymentId}:
     get:
       operationId: getPaymentTransaction
@@ -178,6 +194,10 @@ paths:
                 $ref: '#/components/schemas/PaymentTransactionResponse'
         '400':
           $ref: '#/components/responses/Problem400'
+        '401':
+          $ref: '#/components/responses/Problem401'
+        '403':
+          $ref: '#/components/responses/Problem403'
         '404':
           $ref: '#/components/responses/Problem404'
   /v1/payments/{paymentId}/capture:
@@ -206,6 +226,10 @@ paths:
                 $ref: '#/components/schemas/PaymentTransactionResponse'
         '400':
           $ref: '#/components/responses/Problem400'
+        '401':
+          $ref: '#/components/responses/Problem401'
+        '403':
+          $ref: '#/components/responses/Problem403'
         '404':
           $ref: '#/components/responses/Problem404'
         '409':
@@ -240,10 +264,16 @@ paths:
                 $ref: '#/components/schemas/PaymentTransactionResponse'
         '400':
           $ref: '#/components/responses/Problem400'
+        '401':
+          $ref: '#/components/responses/Problem401'
+        '403':
+          $ref: '#/components/responses/Problem403'
         '404':
           $ref: '#/components/responses/Problem404'
         '409':
           $ref: '#/components/responses/Problem409'
+        '502':
+          $ref: '#/components/responses/Problem502'
   /v1/payments/{paymentId}/refund:
     post:
       operationId: refundCapturedPayment
@@ -270,10 +300,16 @@ paths:
                 $ref: '#/components/schemas/PaymentTransactionResponse'
         '400':
           $ref: '#/components/responses/Problem400'
+        '401':
+          $ref: '#/components/responses/Problem401'
+        '403':
+          $ref: '#/components/responses/Problem403'
         '404':
           $ref: '#/components/responses/Problem404'
         '409':
           $ref: '#/components/responses/Problem409'
+        '502':
+          $ref: '#/components/responses/Problem502'
   /v1/payments/outbox:
     get:
       operationId: listPaymentOutboxEvents
@@ -292,6 +328,10 @@ paths:
                 $ref: '#/components/schemas/OutboxSnapshotResponse'
         '400':
           $ref: '#/components/responses/Problem400'
+        '401':
+          $ref: '#/components/responses/Problem401'
+        '403':
+          $ref: '#/components/responses/Problem403'
 components:
   securitySchemes:
     bearerJwt:
@@ -344,8 +384,14 @@ components:
         application/problem+json:
           schema:
             $ref: '#/components/schemas/ProblemDetails'
+    Problem401:
+      description: Unauthorized (missing or invalid Bearer JWT or mTLS client certificate identity)
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
     Problem403:
-      description: Forbidden (consent or mandate revoked or expired; fail-closed)
+      description: Forbidden (consent/mandate revoked or insufficient role/scope/tenant claim; fail-closed)
       content:
         application/problem+json:
           schema:
@@ -400,7 +446,7 @@ components:
       enum: [ACTIVE, REVOKED]
     PaymentState:
       type: string
-      enum: [AUTHORIZED, CAPTURED, RELEASED, COMPENSATED_RELEASED, REFUNDED]
+      enum: [AUTHORIZED, CAPTURED, RELEASED, COMPENSATED_RELEASED, COMPENSATION_FAILED, REFUNDED]
     CreateContractWalletRequest:
       type: object
       additionalProperties: false
@@ -659,9 +705,7 @@ components:
         - topic
         - partitionKey
         - eventType
-        - minorAmount
-        - currency
-        - dunningRequired
+        - payloadJson
         - headers
       properties:
         topic:
@@ -670,15 +714,8 @@ components:
           type: string
         eventType:
           type: string
-        minorAmount:
-          type: integer
-          format: int64
-        currency:
+        payloadJson:
           type: string
-        dunningRequired:
-          type: boolean
-        compensationReason:
-          type: [string, 'null']
         headers:
           $ref: '#/components/schemas/CloudEventHeadersView'
     OutboxSnapshotResponse:
