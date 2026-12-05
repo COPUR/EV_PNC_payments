@@ -38,12 +38,13 @@ public class RsaBearerJwtVerifier implements BearerJwtVerifier {
         if (alg == null || "none".equalsIgnoreCase(alg)) {
             throw new PaymentsAuthenticationException("Missing or disallowed JWT alg");
         }
-        if (rsaPublicKey != null) {
-            if (!"RS256".equals(alg)) {
-                throw new PaymentsAuthenticationException("JWT alg must be RS256");
-            }
-            verifyRsaSignature(parts[0] + "." + parts[1], parts[2], rsaPublicKey);
+        if (rsaPublicKey == null) {
+            throw new PaymentsAuthenticationException("JWT verification key not configured");
         }
+        if (!"RS256".equals(alg)) {
+            throw new PaymentsAuthenticationException("JWT alg must be RS256");
+        }
+        verifyRsaSignature(parts[0] + "." + parts[1], parts[2], rsaPublicKey);
 
         JsonNode claims = decodeJson(parts[1], "JWT claims");
         JsonNode expNode = claims.get("exp");

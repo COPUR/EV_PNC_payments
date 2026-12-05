@@ -15,6 +15,7 @@ import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.AuthenticationException;
@@ -32,12 +33,32 @@ public class PaymentsSecurityFilter extends OncePerRequestFilter {
     private final Clock clock;
     private final AuthenticationEntryPoint authenticationEntryPoint;
     private final AccessDeniedHandler accessDeniedHandler;
+    private final boolean trustForwardedClientCertHeaders;
+    private final Set<String> trustedProxyAddresses;
 
     public PaymentsSecurityFilter(
         BearerJwtVerifier jwtVerifier,
         Clock clock,
         AuthenticationEntryPoint authenticationEntryPoint,
         AccessDeniedHandler accessDeniedHandler
+    ) {
+        this(
+            jwtVerifier,
+            clock,
+            authenticationEntryPoint,
+            accessDeniedHandler,
+            false,
+            Set.of()
+        );
+    }
+
+    public PaymentsSecurityFilter(
+        BearerJwtVerifier jwtVerifier,
+        Clock clock,
+        AuthenticationEntryPoint authenticationEntryPoint,
+        AccessDeniedHandler accessDeniedHandler,
+        boolean trustForwardedClientCertHeaders,
+        Set<String> trustedProxyAddresses
     ) {
         this.jwtVerifier = Objects.requireNonNull(jwtVerifier, "jwtVerifier must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
@@ -48,6 +69,10 @@ public class PaymentsSecurityFilter extends OncePerRequestFilter {
         this.accessDeniedHandler = Objects.requireNonNull(
             accessDeniedHandler,
             "accessDeniedHandler must not be null"
+        );
+        this.trustForwardedClientCertHeaders = trustForwardedClientCertHeaders;
+        this.trustedProxyAddresses = Set.copyOf(
+            Objects.requireNonNull(trustedProxyAddresses, "trustedProxyAddresses must not be null")
         );
     }
 
@@ -99,7 +124,7 @@ public class PaymentsSecurityFilter extends OncePerRequestFilter {
         }
     }
 
-    private static void verifyMutualTls(
+    private void verifyMutualTls(
         HttpServletRequest request,
         JwtAccessClaims claims,
         Instant now
@@ -127,30 +152,49 @@ public class PaymentsSecurityFilter extends OncePerRequestFilter {
             return;
         }
 
-        String dnHeader = request.getHeader("X-Client-Cert-DN");
-        if (dnHeader != null && !dnHeader.isBlank()) {
-            if (claims.certThumbprint().isPresent()) {
-                throw new PaymentsAuthenticationException(
-                    "Certificate-bound JWT requires X509 client certificate or X-Forwarded-Client-Cert hash"
-                );
+        if (trustForwardedClientCertHeaders && isTrustedProxy(request.getRemoteAddr())) {
+            String xfcc = request.getHeader("X-Forwarded-Client-Cert");
+            if (xfcc != null
+                && !xfcc.isBlank()
+                && (xfcc.contains("Subject=") || xfcc.contains("URI=") || xfcc.contains("Hash="))) {
+                if (claims.certThumbprint().isPresent()
+                    && !xfcc.contains("Hash=" + claims.certThumbprint().get())) {
+                    throw new PaymentsAuthenticationException(
+                        "X-Forwarded-Client-Cert hash does not match JWT cnf.x5t#S256"
+                    );
+                }
+                return;
             }
-            return;
+
+            String dnHeader = request.getHeader("X-Client-Cert-DN");
+            if (dnHeader != null && !dnHeader.isBlank()) {
+                if (claims.certThumbprint().isPresent()) {
+                    throw new PaymentsAuthenticationException(
+                        "Certificate-bound JWT requires X509 client certificate or X-Forwarded-Client-Cert hash"
+                    );
+                }
+                return;
+            }
         }
 
-        String xfcc = request.getHeader("X-Forwarded-Client-Cert");
-        if (xfcc != null
-            && !xfcc.isBlank()
-            && (xfcc.contains("Subject=") || xfcc.contains("URI=") || xfcc.contains("Hash="))) {
-            if (claims.certThumbprint().isPresent()
-                && !xfcc.contains("Hash=" + claims.certThumbprint().get())) {
-                throw new PaymentsAuthenticationException(
-                    "X-Forwarded-Client-Cert hash does not match JWT cnf.x5t#S256"
-                );
-            }
-            return;
-        }
+        throw new PaymentsAuthenticationException("Missing verified mTLS client certificate");
+    }
 
-        throw new PaymentsAuthenticationException("Missing mTLS client certificate or verified mesh identity");
+    private boolean isTrustedProxy(String remoteAddr) {
+        if (remoteAddr == null || remoteAddr.isBlank() || trustedProxyAddresses.isEmpty()) {
+            return false;
+        }
+        String normalized = normalizeLoopback(remoteAddr.trim());
+        for (String trusted : trustedProxyAddresses) {
+            if (!trusted.isBlank() && normalizeLoopback(trusted.trim()).equals(normalized)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String normalizeLoopback(String addr) {
+        return "0:0:0:0:0:0:0:1".equals(addr) ? "::1" : addr;
     }
 
     private static String sha256Thumbprint(X509Certificate cert) {

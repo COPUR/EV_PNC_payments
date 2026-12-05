@@ -5,9 +5,15 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.net.URI;
+import java.security.KeyFactory;
 import java.security.interfaces.RSAPublicKey;
+import java.security.spec.X509EncodedKeySpec;
 import java.time.Clock;
+import java.util.Base64;
+import java.util.List;
+import java.util.Set;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpStatus;
@@ -34,10 +40,29 @@ public class PaymentsSecurityConfig {
     @Bean
     public BearerJwtVerifier bearerJwtVerifier(
         ObjectProvider<RSAPublicKey> rsaPublicKeyProvider,
-        ObjectProvider<ObjectMapper> objectMapperProvider
+        ObjectProvider<ObjectMapper> objectMapperProvider,
+        @Value("${payments.security.jwt.public-key-pem:}") String publicKeyPem
     ) {
         ObjectMapper mapper = objectMapperProvider.getIfAvailable(() -> JsonMapper.builder().build());
-        return new RsaBearerJwtVerifier(rsaPublicKeyProvider.getIfAvailable(), mapper);
+        RSAPublicKey key = rsaPublicKeyProvider.getIfAvailable();
+        if (key == null && publicKeyPem != null && !publicKeyPem.isBlank()) {
+            key = parseRsaPublicKeyPem(publicKeyPem);
+        }
+        return new RsaBearerJwtVerifier(key, mapper);
+    }
+
+    public static RSAPublicKey parseRsaPublicKeyPem(String pem) {
+        try {
+            String normalized = pem
+                .replace("\\n", "\n")
+                .replace("-----BEGIN PUBLIC KEY-----", "")
+                .replace("-----END PUBLIC KEY-----", "")
+                .replaceAll("\\s+", "");
+            byte[] der = Base64.getDecoder().decode(normalized);
+            return (RSAPublicKey) KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(der));
+        } catch (Exception ex) {
+            throw new IllegalStateException("Invalid payments.security.jwt.public-key-pem configuration", ex);
+        }
     }
 
     @Bean
@@ -77,13 +102,17 @@ public class PaymentsSecurityConfig {
         BearerJwtVerifier bearerJwtVerifier,
         ObjectProvider<Clock> clockProvider,
         AuthenticationEntryPoint paymentsAuthenticationEntryPoint,
-        AccessDeniedHandler paymentsAccessDeniedHandler
+        AccessDeniedHandler paymentsAccessDeniedHandler,
+        @Value("${payments.security.mtls.trust-forwarded-headers:false}") boolean trustForwardedHeaders,
+        @Value("${payments.security.mtls.trusted-proxy-ips:}") List<String> trustedProxyIps
     ) {
         return new PaymentsSecurityFilter(
             bearerJwtVerifier,
             clockProvider.getIfAvailable(Clock::systemUTC),
             paymentsAuthenticationEntryPoint,
-            paymentsAccessDeniedHandler
+            paymentsAccessDeniedHandler,
+            trustForwardedHeaders,
+            trustedProxyIps == null ? Set.of() : Set.copyOf(trustedProxyIps)
         );
     }
 

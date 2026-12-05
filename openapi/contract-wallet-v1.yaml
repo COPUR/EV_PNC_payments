@@ -28,7 +28,7 @@ servers:
     description: Non-production contract sandbox
 security:
   - bearerJwt: []
-  - mutualTls: []
+    mutualTls: []
 tags:
   - name: ContractWallets
     description: Consented contract wallet registration, spend cap visibility, revocation (`EV-19`), and pre-auth holds.

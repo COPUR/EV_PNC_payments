@@ -22,7 +22,13 @@ import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.annotation.Import;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@SpringBootTest(
+    webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+    properties = {
+        "payments.security.mtls.trust-forwarded-headers=true",
+        "payments.security.mtls.trusted-proxy-ips=127.0.0.1,::1"
+    }
+)
 @Import(TestSecuritySupport.TestJwtKeyConfig.class)
 class ContractWalletCompensationIntegrationTest {
 
@@ -103,7 +109,7 @@ class ContractWalletCompensationIntegrationTest {
         HttpRequest req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
             .timeout(Duration.ofSeconds(5))
             .header("Authorization", adminJwt())
-            .header("X-Client-Cert-DN", CLIENT_DN)
+            .header("X-Forwarded-Client-Cert", "Subject=\"" + CLIENT_DN + "\";URI=spiffe://evpnc/comp")
             .header("X-Tenant-Id", TENANT)
             .header("Idempotency-Key", idemKey)
             .header("traceparent", TRACEPARENT)
@@ -117,7 +123,7 @@ class ContractWalletCompensationIntegrationTest {
         HttpRequest req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
             .timeout(Duration.ofSeconds(5))
             .header("Authorization", adminJwt())
-            .header("X-Client-Cert-DN", CLIENT_DN)
+            .header("X-Forwarded-Client-Cert", "Subject=\"" + CLIENT_DN + "\";URI=spiffe://evpnc/comp")
             .header("X-Tenant-Id", TENANT)
             .GET()
             .build();

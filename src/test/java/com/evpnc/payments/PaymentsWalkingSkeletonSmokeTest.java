@@ -15,7 +15,13 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.annotation.Import;
 
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@SpringBootTest(
+    webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+    properties = {
+        "payments.security.mtls.trust-forwarded-headers=true",
+        "payments.security.mtls.trusted-proxy-ips=127.0.0.1,::1"
+    }
+)
 @Import(TestSecuritySupport.TestJwtKeyConfig.class)
 class PaymentsWalkingSkeletonSmokeTest {
 
@@ -102,7 +108,7 @@ class PaymentsWalkingSkeletonSmokeTest {
             .GET();
         if (tenant != null) {
             builder.header("Authorization", adminJwt());
-            builder.header("X-Client-Cert-DN", CLIENT_DN);
+            builder.header("X-Forwarded-Client-Cert", "Subject=\"" + CLIENT_DN + "\";URI=spiffe://evpnc/e2e");
             builder.header("X-Tenant-Id", tenant);
         }
         return client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
@@ -117,7 +123,7 @@ class PaymentsWalkingSkeletonSmokeTest {
         HttpRequest request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
             .timeout(Duration.ofSeconds(5))
             .header("Authorization", adminJwt())
-            .header("X-Client-Cert-DN", CLIENT_DN)
+            .header("X-Forwarded-Client-Cert", "Subject=\"" + CLIENT_DN + "\";URI=spiffe://evpnc/e2e")
             .header("X-Tenant-Id", TENANT)
             .header("Idempotency-Key", idempotencyKey)
             .header("X-Request-ID", "req-e2e-100")

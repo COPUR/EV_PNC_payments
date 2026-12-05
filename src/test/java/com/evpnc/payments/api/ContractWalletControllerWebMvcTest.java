@@ -1,5 +1,7 @@
 package com.evpnc.payments.api;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -14,7 +16,9 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.evpnc.payments.TestSecuritySupport;
+import com.evpnc.payments.security.PaymentsAuthenticationException;
 import com.evpnc.payments.security.PaymentsSecurityConfig;
+import com.evpnc.payments.security.RsaBearerJwtVerifier;
 import com.evpnc.payments.wallet.CaptureCompensatedException;
 import com.evpnc.payments.wallet.CloudEventHeaders;
 import com.evpnc.payments.wallet.CommandOutcome;
@@ -51,6 +55,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.context.WebApplicationContext;
+import tools.jackson.databind.json.JsonMapper;
 
 @WebMvcTest(ContractWalletController.class)
 @Import({
@@ -104,8 +109,8 @@ class ContractWalletControllerWebMvcTest {
         String adminJwt = adminToken(TENANT);
 
         mockMvc.perform(post("/v1/contract-wallets")
+                .requestAttr("jakarta.servlet.request.X509Certificate", mockClientCert())
                 .header("Authorization", adminJwt)
-                .header("X-Client-Cert-DN", CLIENT_DN)
                 .header("X-Tenant-Id", TENANT)
                 .header("Idempotency-Key", "idem-wlt-100")
                 .header("X-Request-ID", "req-wlt-1")
@@ -119,8 +124,8 @@ class ContractWalletControllerWebMvcTest {
             .andExpect(jsonPath("$.status").value("ACTIVE"));
 
         mockMvc.perform(post("/v1/contract-wallets")
+                .requestAttr("jakarta.servlet.request.X509Certificate", mockClientCert())
                 .header("Authorization", adminJwt)
-                .header("X-Client-Cert-DN", CLIENT_DN)
                 .header("X-Tenant-Id", TENANT)
                 .header("Idempotency-Key", "idem-wlt-100")
                 .contentType(MediaType.APPLICATION_JSON)
@@ -146,7 +151,7 @@ class ContractWalletControllerWebMvcTest {
 
         // Missing Authorization -> 401
         mockMvc.perform(get("/v1/contract-wallets/wlt-100")
-                .header("X-Client-Cert-DN", CLIENT_DN)
+                .requestAttr("jakarta.servlet.request.X509Certificate", mockClientCert())
                 .header("X-Tenant-Id", TENANT))
             .andExpect(status().isUnauthorized())
             .andExpect(content().contentType(MediaType.APPLICATION_PROBLEM_JSON))
@@ -154,16 +159,52 @@ class ContractWalletControllerWebMvcTest {
 
         // Expired Bearer JWT -> 401
         mockMvc.perform(get("/v1/contract-wallets/wlt-100")
+                .requestAttr("jakarta.servlet.request.X509Certificate", mockClientCert())
                 .header("Authorization", expiredJwt)
+                .header("X-Tenant-Id", TENANT))
+            .andExpect(status().isUnauthorized())
+            .andExpect(content().contentType(MediaType.APPLICATION_PROBLEM_JSON))
+            .andExpect(jsonPath("$.code").value("unauthorized"));
+
+        // Unconfigured RSA public key fails closed on verify
+        RsaBearerJwtVerifier unconfigured = new RsaBearerJwtVerifier(null, JsonMapper.builder().build());
+        PaymentsAuthenticationException missingKeyEx = assertThrows(
+            PaymentsAuthenticationException.class,
+            () -> unconfigured.verify(adminJwt, NOW)
+        );
+        assertEquals("JWT verification key not configured", missingKeyEx.getMessage());
+
+        // Configured PEM public key verifies JWT cleanly; invalid PEM fails fast
+        String pem = "-----BEGIN PUBLIC KEY-----\n"
+            + Base64.getEncoder().encodeToString(TestSecuritySupport.TEST_RSA_KEY_PAIR.getPublic().getEncoded())
+            + "\n-----END PUBLIC KEY-----";
+        RsaBearerJwtVerifier pemVerifier = new RsaBearerJwtVerifier(
+            PaymentsSecurityConfig.parseRsaPublicKeyPem(pem),
+            JsonMapper.builder().build()
+        );
+        assertEquals("admin-1", pemVerifier.verify(adminJwt, NOW).subject());
+        assertThrows(IllegalStateException.class, () -> PaymentsSecurityConfig.parseRsaPublicKeyPem("not-a-pem"));
+
+        // Missing mTLS cert / identity -> 401
+        mockMvc.perform(get("/v1/contract-wallets/wlt-100")
+                .header("Authorization", adminJwt)
+                .header("X-Tenant-Id", TENANT))
+            .andExpect(status().isUnauthorized())
+            .andExpect(content().contentType(MediaType.APPLICATION_PROBLEM_JSON))
+            .andExpect(jsonPath("$.code").value("unauthorized"));
+
+        // Arbitrary client-supplied X-Client-Cert-DN or X-Forwarded-Client-Cert rejected when untrusted -> 401
+        mockMvc.perform(get("/v1/contract-wallets/wlt-100")
+                .header("Authorization", adminJwt)
                 .header("X-Client-Cert-DN", CLIENT_DN)
                 .header("X-Tenant-Id", TENANT))
             .andExpect(status().isUnauthorized())
             .andExpect(content().contentType(MediaType.APPLICATION_PROBLEM_JSON))
             .andExpect(jsonPath("$.code").value("unauthorized"));
 
-        // Missing mTLS cert / identity -> 401
         mockMvc.perform(get("/v1/contract-wallets/wlt-100")
                 .header("Authorization", adminJwt)
+                .header("X-Forwarded-Client-Cert", "Subject=\"CN=attacker\";URI=spiffe://evpnc/attacker")
                 .header("X-Tenant-Id", TENANT))
             .andExpect(status().isUnauthorized())
             .andExpect(content().contentType(MediaType.APPLICATION_PROBLEM_JSON))
@@ -201,8 +242,8 @@ class ContractWalletControllerWebMvcTest {
 
         // Cross-tenant JWT claim vs X-Tenant-Id header -> 403
         mockMvc.perform(get("/v1/contract-wallets/wlt-100")
+                .requestAttr("jakarta.servlet.request.X509Certificate", mockClientCert())
                 .header("Authorization", adminJwt)
-                .header("X-Client-Cert-DN", CLIENT_DN)
                 .header("X-Tenant-Id", "other-tenant"))
             .andExpect(status().isForbidden())
             .andExpect(content().contentType(MediaType.APPLICATION_PROBLEM_JSON))
@@ -210,8 +251,8 @@ class ContractWalletControllerWebMvcTest {
 
         // PAYMENTS_READER attempting wallet registration -> 403
         mockMvc.perform(post("/v1/contract-wallets")
+                .requestAttr("jakarta.servlet.request.X509Certificate", mockClientCert())
                 .header("Authorization", readerJwt)
-                .header("X-Client-Cert-DN", CLIENT_DN)
                 .header("X-Tenant-Id", TENANT)
                 .header("Idempotency-Key", "idem-rbac-1")
                 .contentType(MediaType.APPLICATION_JSON)
@@ -235,8 +276,8 @@ class ContractWalletControllerWebMvcTest {
 
         // CPO_OPERATOR attempting refund -> 403
         mockMvc.perform(post("/v1/payments/pay-100/refund")
+                .requestAttr("jakarta.servlet.request.X509Certificate", mockClientCert())
                 .header("Authorization", cpoJwt)
-                .header("X-Client-Cert-DN", CLIENT_DN)
                 .header("X-Tenant-Id", TENANT)
                 .header("Idempotency-Key", "idem-rbac-2")
                 .contentType(MediaType.APPLICATION_JSON)
@@ -269,8 +310,8 @@ class ContractWalletControllerWebMvcTest {
             """;
 
         mockMvc.perform(post("/v1/contract-wallets/wlt-100/pre-auth")
+                .requestAttr("jakarta.servlet.request.X509Certificate", mockClientCert())
                 .header("Authorization", adminJwt)
-                .header("X-Client-Cert-DN", CLIENT_DN)
                 .header("X-Tenant-Id", TENANT)
                 .header("Idempotency-Key", "idem-cap-exceed")
                 .contentType(MediaType.APPLICATION_JSON)
@@ -280,8 +321,8 @@ class ContractWalletControllerWebMvcTest {
             .andExpect(jsonPath("$.code").value("spend_cap_exceeded"));
 
         mockMvc.perform(post("/v1/contract-wallets/wlt-100/pre-auth")
+                .requestAttr("jakarta.servlet.request.X509Certificate", mockClientCert())
                 .header("Authorization", adminJwt)
-                .header("X-Client-Cert-DN", CLIENT_DN)
                 .header("X-Tenant-Id", TENANT)
                 .header("Idempotency-Key", "idem-revoked")
                 .contentType(MediaType.APPLICATION_JSON)
@@ -291,8 +332,8 @@ class ContractWalletControllerWebMvcTest {
             .andExpect(jsonPath("$.code").value("consent_revoked"));
 
         mockMvc.perform(post("/v1/contract-wallets/wlt-100/pre-auth")
+                .requestAttr("jakarta.servlet.request.X509Certificate", mockClientCert())
                 .header("Authorization", adminJwt)
-                .header("X-Client-Cert-DN", CLIENT_DN)
                 .header("X-Tenant-Id", TENANT)
                 .header("Idempotency-Key", "idem-conflict")
                 .contentType(MediaType.APPLICATION_JSON)
@@ -302,8 +343,8 @@ class ContractWalletControllerWebMvcTest {
             .andExpect(jsonPath("$.code").value("conflict"));
 
         mockMvc.perform(post("/v1/contract-wallets/wlt-100/pre-auth")
+                .requestAttr("jakarta.servlet.request.X509Certificate", mockClientCert())
                 .header("Authorization", adminJwt)
-                .header("X-Client-Cert-DN", CLIENT_DN)
                 .header("X-Tenant-Id", TENANT)
                 .header("Idempotency-Key", "idem-psp-down")
                 .contentType(MediaType.APPLICATION_JSON)
@@ -313,16 +354,16 @@ class ContractWalletControllerWebMvcTest {
             .andExpect(jsonPath("$.code").value("psp_gateway_error"));
 
         mockMvc.perform(get("/v1/contract-wallets/wlt-missing")
+                .requestAttr("jakarta.servlet.request.X509Certificate", mockClientCert())
                 .header("Authorization", adminJwt)
-                .header("X-Client-Cert-DN", CLIENT_DN)
                 .header("X-Tenant-Id", TENANT))
             .andExpect(status().isNotFound())
             .andExpect(content().contentType(MediaType.APPLICATION_PROBLEM_JSON))
             .andExpect(jsonPath("$.code").value("resource_not_found"));
 
         mockMvc.perform(post("/v1/payments/pay-fail/capture")
+                .requestAttr("jakarta.servlet.request.X509Certificate", mockClientCert())
                 .header("Authorization", adminJwt)
-                .header("X-Client-Cert-DN", CLIENT_DN)
                 .header("X-Tenant-Id", TENANT)
                 .header("Idempotency-Key", "idem-fail-cap")
                 .contentType(MediaType.APPLICATION_JSON)
@@ -337,8 +378,8 @@ class ContractWalletControllerWebMvcTest {
         String adminJwt = adminToken(TENANT);
 
         mockMvc.perform(post("/v1/contract-wallets")
+                .requestAttr("jakarta.servlet.request.X509Certificate", mockClientCert())
                 .header("Authorization", adminJwt)
-                .header("X-Client-Cert-DN", CLIENT_DN)
                 .header("X-Tenant-Id", TENANT)
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("{}"))
@@ -347,8 +388,8 @@ class ContractWalletControllerWebMvcTest {
             .andExpect(jsonPath("$.code").value("missing_required_header"));
 
         mockMvc.perform(post("/v1/contract-wallets")
+                .requestAttr("jakarta.servlet.request.X509Certificate", mockClientCert())
                 .header("Authorization", adminJwt)
-                .header("X-Client-Cert-DN", CLIENT_DN)
                 .header("X-Tenant-Id", TENANT)
                 .header("Idempotency-Key", "idem-bad-json")
                 .contentType(MediaType.APPLICATION_JSON)
@@ -359,8 +400,8 @@ class ContractWalletControllerWebMvcTest {
 
         // Unknown JSON field rejected due to fail-on-unknown-properties: true
         mockMvc.perform(post("/v1/contract-wallets/wlt-100/revoke")
+                .requestAttr("jakarta.servlet.request.X509Certificate", mockClientCert())
                 .header("Authorization", adminJwt)
-                .header("X-Client-Cert-DN", CLIENT_DN)
                 .header("X-Tenant-Id", TENANT)
                 .header("Idempotency-Key", "idem-unknown-prop")
                 .contentType(MediaType.APPLICATION_JSON)
@@ -370,8 +411,8 @@ class ContractWalletControllerWebMvcTest {
             .andExpect(jsonPath("$.code").value("invalid_request"));
 
         mockMvc.perform(post("/v1/contract-wallets")
+                .requestAttr("jakarta.servlet.request.X509Certificate", mockClientCert())
                 .header("Authorization", adminJwt)
-                .header("X-Client-Cert-DN", CLIENT_DN)
                 .header("X-Tenant-Id", TENANT)
                 .header("Idempotency-Key", "idem-bad-dto")
                 .contentType(MediaType.APPLICATION_JSON)
@@ -381,8 +422,8 @@ class ContractWalletControllerWebMvcTest {
             .andExpect(jsonPath("$.code").value("validation_failed"));
 
         mockMvc.perform(get("/v1/contract-wallets/wlt-100")
+                .requestAttr("jakarta.servlet.request.X509Certificate", mockClientCert())
                 .header("Authorization", adminJwt)
-                .header("X-Client-Cert-DN", CLIENT_DN)
                 .header("X-Tenant-Id", TENANT)
                 .header("traceparent", "bad-traceparent"))
             .andExpect(status().isBadRequest())
@@ -391,8 +432,8 @@ class ContractWalletControllerWebMvcTest {
 
         // All-zero W3C trace-id rejected
         mockMvc.perform(get("/v1/contract-wallets/wlt-100")
+                .requestAttr("jakarta.servlet.request.X509Certificate", mockClientCert())
                 .header("Authorization", adminJwt)
-                .header("X-Client-Cert-DN", CLIENT_DN)
                 .header("X-Tenant-Id", TENANT)
                 .header("traceparent", "00-00000000000000000000000000000000-00f067aa0ba902b7-01"))
             .andExpect(status().isBadRequest())
@@ -400,8 +441,8 @@ class ContractWalletControllerWebMvcTest {
             .andExpect(jsonPath("$.code").value("invalid_request"));
 
         mockMvc.perform(post("/v1/contract-wallets")
+                .requestAttr("jakarta.servlet.request.X509Certificate", mockClientCert())
                 .header("Authorization", adminJwt)
-                .header("X-Client-Cert-DN", CLIENT_DN)
                 .header("X-Tenant-Id", TENANT)
                 .header("Idempotency-Key", "idem-bad-ct")
                 .contentType(MediaType.TEXT_PLAIN)
@@ -410,8 +451,8 @@ class ContractWalletControllerWebMvcTest {
             .andExpect(content().contentType(MediaType.APPLICATION_PROBLEM_JSON));
 
         mockMvc.perform(delete("/v1/contract-wallets/wlt-100")
+                .requestAttr("jakarta.servlet.request.X509Certificate", mockClientCert())
                 .header("Authorization", adminJwt)
-                .header("X-Client-Cert-DN", CLIENT_DN)
                 .header("X-Tenant-Id", TENANT))
             .andExpect(status().isMethodNotAllowed())
             .andExpect(content().contentType(MediaType.APPLICATION_PROBLEM_JSON));
@@ -452,16 +493,16 @@ class ContractWalletControllerWebMvcTest {
         String adminJwt = adminToken(TENANT);
 
         mockMvc.perform(get("/v1/payments/outbox")
+                .requestAttr("jakarta.servlet.request.X509Certificate", mockClientCert())
                 .header("Authorization", adminJwt)
-                .header("X-Forwarded-Client-Cert", "Subject=\"CN=auditor\";URI=spiffe://evpnc/auditor")
                 .header("X-Tenant-Id", TENANT))
             .andExpect(status().isOk())
             .andExpect(jsonPath("$.events[0].headers.mandateid").value("mnd-100"))
             .andExpect(jsonPath("$.events[0].payloadJson").value(payloadJson));
 
         mockMvc.perform(post("/v1/contract-wallets/wlt-100/revoke")
+                .requestAttr("jakarta.servlet.request.X509Certificate", mockClientCert())
                 .header("Authorization", adminJwt)
-                .header("X-Client-Cert-DN", CLIENT_DN)
                 .header("X-Tenant-Id", TENANT)
                 .header("Idempotency-Key", "idem-rev-100")
                 .contentType(MediaType.APPLICATION_JSON)
@@ -470,16 +511,16 @@ class ContractWalletControllerWebMvcTest {
             .andExpect(jsonPath("$.status").value("REVOKED"));
 
         mockMvc.perform(get("/v1/payments/pay-100")
+                .requestAttr("jakarta.servlet.request.X509Certificate", mockClientCert())
                 .header("Authorization", adminJwt)
-                .header("X-Client-Cert-DN", CLIENT_DN)
                 .header("X-Tenant-Id", TENANT))
             .andExpect(status().isOk())
             .andExpect(jsonPath("$.state").value("AUTHORIZED"))
             .andExpect(jsonPath("$.occurredDayUtc").doesNotExist());
 
         mockMvc.perform(post("/v1/payments/pay-100/release")
+                .requestAttr("jakarta.servlet.request.X509Certificate", mockClientCert())
                 .header("Authorization", adminJwt)
-                .header("X-Client-Cert-DN", CLIENT_DN)
                 .header("X-Tenant-Id", TENANT)
                 .header("Idempotency-Key", "idem-rel-100")
                 .contentType(MediaType.APPLICATION_JSON)
@@ -488,14 +529,20 @@ class ContractWalletControllerWebMvcTest {
             .andExpect(jsonPath("$.state").value("RELEASED"));
 
         mockMvc.perform(post("/v1/payments/pay-100/refund")
+                .requestAttr("jakarta.servlet.request.X509Certificate", mockClientCert())
                 .header("Authorization", adminJwt)
-                .header("X-Client-Cert-DN", CLIENT_DN)
                 .header("X-Tenant-Id", TENANT)
                 .header("Idempotency-Key", "idem-ref-100")
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("{\"reason\":\"cdr_credit\"}"))
             .andExpect(status().isOk())
             .andExpect(jsonPath("$.state").value("REFUNDED"));
+    }
+
+    private static X509Certificate[] mockClientCert() {
+        X509Certificate cert = mock(X509Certificate.class);
+        when(cert.getSubjectX500Principal()).thenReturn(new X500Principal(CLIENT_DN));
+        return new X509Certificate[] { cert };
     }
 
     private static String adminToken(String tenantId) {
