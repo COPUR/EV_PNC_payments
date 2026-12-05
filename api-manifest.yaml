@@ -1,0 +1,37 @@
+schemaVersion: "1.0.0"
+product: ev-pnc-platform
+service:
+  id: ev-pnc-payments
+  name: EV PnC Payments Service
+  ownerSquad: payments
+  tribe: ev-pnc
+  repository: COPUR/EV_PNC_payments
+  nfrClass: kritik
+  kind: runtime-service
+  exposure: internal
+  dataClassification: confidential
+  description: Consented EV Plug&Charge contract wallet, spend caps, and PSP pre-auth/capture/compensation saga.
+interfaces:
+  - id: contract-wallet-payments-v1
+    kind: openapi
+    specVersion: "3.1.0"
+    version: "1.0.0"
+    aliases:
+      - latest
+    specPath: openapi/contract-wallet-v1.yaml
+    exposure: internal
+    dataClassification: confidential
+    lifecycle: active
+  - id: payment-events-v1
+    kind: asyncapi
+    specVersion: "3.0.0"
+    version: "1.0.0"
+    aliases:
+      - latest
+    specPath: asyncapi/payment-events-v1.yaml
+    exposure: internal
+    dataClassification: internal
+    lifecycle: active
+readmeSync:
+  readmePath: README.md
+  enforceSections: true

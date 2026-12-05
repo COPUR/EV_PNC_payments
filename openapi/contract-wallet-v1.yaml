@@ -1,0 +1,751 @@
+openapi: 3.1.0
+jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
+info:
+  title: EV PnC Consented Contract Wallet & Payment Saga API
+  version: 1.0.0
+  summary: Consented EV Plug&Charge contract wallet, spend caps, and PSP pre-auth/capture/compensation saga.
+  description: |
+    Canonical OpenAPI 3.1.0 contract for `EV_PNC_payments` implementing use cases `EV-19` and `EV-08`
+    within the bounded EV PnC family (`EV-J2`).
+
+    Invariants:
+    - Every request is scoped to `X-Tenant-Id`.
+    - Every mutating POST command requires `Idempotency-Key` (24 h replay window, conflict on payload mismatch).
+    - Consented wallets enforce `perTxCapMinor` and UTC `dailyCapMinor`, failing closed on revoked/expired mandates.
+    - Every state transition appends an outbox record with CloudEvents headers (`ce_id`, `ce_type`, `traceparent`, `mandateid`).
+    - All error responses use RFC 9457 `application/problem+json`.
+    - Pseudonymous identifiers only (`driverRef`, `vehicleRef`, `emaid`, `contractId`); zero PAN, VIN, TCKN, plate, or PII (`ADR-0013`).
+  contact:
+    name: PAY Payments Squad
+    url: https://github.com/COPUR/EV_PNC_payments
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+servers:
+  - url: https://api.payments.evpnc.example
+    description: Production internal EV PnC service mesh (mTLS + OAuth2/JWT)
+  - url: https://sandbox.payments.evpnc.example
+    description: Non-production contract sandbox
+security:
+  - bearerJwt: []
+    mutualTls: []
+tags:
+  - name: ContractWallets
+    description: Consented contract wallet registration, spend cap visibility, revocation (`EV-19`), and pre-auth holds.
+  - name: PaymentSaga
+    description: PSP pre-auth capture, explicit release compensation, semantic refund (`EV-08`), and outbox inspection.
+paths:
+  /v1/contract-wallets:
+    post:
+      operationId: createContractWallet
+      tags: [ContractWallets]
+      summary: Register or replay a consented contract wallet with spend caps
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/TraceparentHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateContractWalletRequest'
+      responses:
+        '201':
+          description: Contract wallet created and ContractWalletActivated outbox event recorded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContractWalletResponse'
+        '200':
+          description: Idempotent replay of an identical contract wallet request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContractWalletResponse'
+        '400':
+          $ref: '#/components/responses/Problem400'
+        '401':
+          $ref: '#/components/responses/Problem401'
+        '403':
+          $ref: '#/components/responses/Problem403'
+        '409':
+          $ref: '#/components/responses/Problem409'
+  /v1/contract-wallets/{walletId}:
+    get:
+      operationId: getContractWallet
+      tags: [ContractWallets]
+      summary: Read consented contract wallet state and UTC daily spend cap utilization
+      parameters:
+        - $ref: '#/components/parameters/WalletIdPath'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/TraceparentHeader'
+      responses:
+        '200':
+          description: Contract wallet details and daily spend counters.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContractWalletResponse'
+        '400':
+          $ref: '#/components/responses/Problem400'
+        '401':
+          $ref: '#/components/responses/Problem401'
+        '403':
+          $ref: '#/components/responses/Problem403'
+        '404':
+          $ref: '#/components/responses/Problem404'
+  /v1/contract-wallets/{walletId}/revoke:
+    post:
+      operationId: revokeContractWallet
+      tags: [ContractWallets]
+      summary: Immediately revoke wallet mandate so new PnC pre-authorizations fail closed
+      parameters:
+        - $ref: '#/components/parameters/WalletIdPath'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/TraceparentHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RevokeWalletRequest'
+      responses:
+        '200':
+          description: Contract wallet revoked (or idempotent replay) and outbox event recorded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContractWalletResponse'
+        '400':
+          $ref: '#/components/responses/Problem400'
+        '401':
+          $ref: '#/components/responses/Problem401'
+        '403':
+          $ref: '#/components/responses/Problem403'
+        '404':
+          $ref: '#/components/responses/Problem404'
+        '409':
+          $ref: '#/components/responses/Problem409'
+  /v1/contract-wallets/{walletId}/pre-auth:
+    post:
+      operationId: preAuthorizeWalletPayment
+      tags: [ContractWallets]
+      summary: Pre-authorize a charging session hold within active consent and spend caps
+      parameters:
+        - $ref: '#/components/parameters/WalletIdPath'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/TraceparentHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PreAuthRequest'
+      responses:
+        '201':
+          description: Pre-authorization hold created and PaymentPreAuthorized outbox event recorded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentTransactionResponse'
+        '200':
+          description: Idempotent replay of the pre-authorization request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentTransactionResponse'
+        '400':
+          $ref: '#/components/responses/Problem400'
+        '401':
+          $ref: '#/components/responses/Problem401'
+        '403':
+          $ref: '#/components/responses/Problem403'
+        '404':
+          $ref: '#/components/responses/Problem404'
+        '409':
+          $ref: '#/components/responses/Problem409'
+        '422':
+          $ref: '#/components/responses/Problem422'
+        '502':
+          $ref: '#/components/responses/Problem502'
+  /v1/payments/{paymentId}:
+    get:
+      operationId: getPaymentTransaction
+      tags: [PaymentSaga]
+      summary: Fetch payment saga status by paymentId
+      parameters:
+        - $ref: '#/components/parameters/PaymentIdPath'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/TraceparentHeader'
+      responses:
+        '200':
+          description: Current payment saga record.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentTransactionResponse'
+        '400':
+          $ref: '#/components/responses/Problem400'
+        '401':
+          $ref: '#/components/responses/Problem401'
+        '403':
+          $ref: '#/components/responses/Problem403'
+        '404':
+          $ref: '#/components/responses/Problem404'
+  /v1/payments/{paymentId}/capture:
+    post:
+      operationId: capturePaymentFromCdr
+      tags: [PaymentSaga]
+      summary: Capture final CDR amount or execute release compensation on PSP failure
+      parameters:
+        - $ref: '#/components/parameters/PaymentIdPath'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/TraceparentHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CaptureCdrRequest'
+      responses:
+        '200':
+          description: Payment captured cleanly (or idempotent replay) and outbox event recorded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentTransactionResponse'
+        '400':
+          $ref: '#/components/responses/Problem400'
+        '401':
+          $ref: '#/components/responses/Problem401'
+        '403':
+          $ref: '#/components/responses/Problem403'
+        '404':
+          $ref: '#/components/responses/Problem404'
+        '409':
+          $ref: '#/components/responses/Problem409'
+        '422':
+          $ref: '#/components/responses/Problem422'
+        '502':
+          $ref: '#/components/responses/Problem502'
+  /v1/payments/{paymentId}/release:
+    post:
+      operationId: releasePreAuthorization
+      tags: [PaymentSaga]
+      summary: Explicitly release an unused AUTHORIZED pre-auth hold and free daily cap
+      parameters:
+        - $ref: '#/components/parameters/PaymentIdPath'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/TraceparentHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReleaseRequest'
+      responses:
+        '200':
+          description: Pre-auth hold released (or idempotent replay) and outbox event recorded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentTransactionResponse'
+        '400':
+          $ref: '#/components/responses/Problem400'
+        '401':
+          $ref: '#/components/responses/Problem401'
+        '403':
+          $ref: '#/components/responses/Problem403'
+        '404':
+          $ref: '#/components/responses/Problem404'
+        '409':
+          $ref: '#/components/responses/Problem409'
+        '502':
+          $ref: '#/components/responses/Problem502'
+  /v1/payments/{paymentId}/refund:
+    post:
+      operationId: refundCapturedPayment
+      tags: [PaymentSaga]
+      summary: Issue semantic refund compensation for a CAPTURED payment
+      parameters:
+        - $ref: '#/components/parameters/PaymentIdPath'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/TraceparentHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefundRequest'
+      responses:
+        '200':
+          description: Payment refunded (or idempotent replay) and outbox event recorded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentTransactionResponse'
+        '400':
+          $ref: '#/components/responses/Problem400'
+        '401':
+          $ref: '#/components/responses/Problem401'
+        '403':
+          $ref: '#/components/responses/Problem403'
+        '404':
+          $ref: '#/components/responses/Problem404'
+        '409':
+          $ref: '#/components/responses/Problem409'
+        '502':
+          $ref: '#/components/responses/Problem502'
+  /v1/payments/outbox:
+    get:
+      operationId: listPaymentOutboxEvents
+      tags: [PaymentSaga]
+      summary: List durable outbox events with CloudEvents headers for the tenant
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/TraceparentHeader'
+      responses:
+        '200':
+          description: Tenant-scoped outbox events in emission order.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutboxSnapshotResponse'
+        '400':
+          $ref: '#/components/responses/Problem400'
+        '401':
+          $ref: '#/components/responses/Problem401'
+        '403':
+          $ref: '#/components/responses/Problem403'
+components:
+  securitySchemes:
+    bearerJwt:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    mutualTls:
+      type: mutualTLS
+  parameters:
+    WalletIdPath:
+      name: walletId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/ExternalRef'
+    PaymentIdPath:
+      name: paymentId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/ExternalRef'
+    TenantIdHeader:
+      name: X-Tenant-Id
+      in: header
+      required: true
+      schema:
+        $ref: '#/components/schemas/TenantId'
+    IdempotencyKeyHeader:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema:
+        $ref: '#/components/schemas/IdempotencyKey'
+    RequestIdHeader:
+      name: X-Request-ID
+      in: header
+      required: false
+      schema:
+        $ref: '#/components/schemas/CorrelationId'
+    TraceparentHeader:
+      name: traceparent
+      in: header
+      required: false
+      schema:
+        $ref: '#/components/schemas/Traceparent'
+  responses:
+    Problem400:
+      description: Bad Request (missing header, validation failure, or malformed payload)
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    Problem401:
+      description: Unauthorized (missing or invalid Bearer JWT or mTLS client certificate identity)
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    Problem403:
+      description: Forbidden (consent/mandate revoked or insufficient role/scope/tenant claim; fail-closed)
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    Problem404:
+      description: Not Found (resource missing or outside caller tenant)
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    Problem409:
+      description: Conflict (Idempotency-Key payload mismatch or invalid saga transition)
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    Problem422:
+      description: Unprocessable Entity (per-transaction or daily spend cap exceeded, or capture > pre-auth)
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    Problem502:
+      description: Bad Gateway (downstream PSP failure after explicit release compensation)
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+  schemas:
+    TenantId:
+      type: string
+      pattern: '^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$'
+    ExternalRef:
+      type: string
+      pattern: '^[a-zA-Z0-9._-]{1,64}$'
+    IdempotencyKey:
+      type: string
+      minLength: 8
+      maxLength: 128
+      pattern: '^[a-zA-Z0-9._:-]{8,128}$'
+    CorrelationId:
+      type: string
+      pattern: '^[a-zA-Z0-9._:-]{1,128}$'
+    Traceparent:
+      type: string
+      pattern: '^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$'
+    CurrencyCode:
+      type: string
+      pattern: '^[A-Z]{3}$'
+    WalletStatus:
+      type: string
+      enum: [ACTIVE, REVOKED]
+    PaymentState:
+      type: string
+      enum: [AUTHORIZED, CAPTURED, RELEASED, COMPENSATED_RELEASED, COMPENSATION_FAILED, REFUNDED]
+    CreateContractWalletRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - walletId
+        - contractId
+        - emaid
+        - vehicleRef
+        - driverRef
+        - consentGrantId
+        - mandateId
+        - perTxCapMinor
+        - dailyCapMinor
+        - currency
+      properties:
+        walletId:
+          $ref: '#/components/schemas/ExternalRef'
+        contractId:
+          $ref: '#/components/schemas/ExternalRef'
+        emaid:
+          type: string
+          pattern: '^[A-Z]{2}-[A-Z0-9]{3}-[A-Z0-9-]{4,32}$'
+        vehicleRef:
+          $ref: '#/components/schemas/ExternalRef'
+        driverRef:
+          $ref: '#/components/schemas/ExternalRef'
+        consentGrantId:
+          $ref: '#/components/schemas/ExternalRef'
+        mandateId:
+          $ref: '#/components/schemas/ExternalRef'
+        perTxCapMinor:
+          type: integer
+          format: int64
+          minimum: 1
+        dailyCapMinor:
+          type: integer
+          format: int64
+          minimum: 1
+        currency:
+          $ref: '#/components/schemas/CurrencyCode'
+        expiresAt:
+          type: string
+          format: date-time
+    RevokeWalletRequest:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          minLength: 3
+          maxLength: 120
+    PreAuthRequest:
+      type: object
+      additionalProperties: false
+      required: [paymentId, mandateId, preAuthMinor, currency]
+      properties:
+        paymentId:
+          $ref: '#/components/schemas/ExternalRef'
+        mandateId:
+          $ref: '#/components/schemas/ExternalRef'
+        sessionId:
+          $ref: '#/components/schemas/ExternalRef'
+        preAuthMinor:
+          type: integer
+          format: int64
+          minimum: 1
+        currency:
+          $ref: '#/components/schemas/CurrencyCode'
+    CaptureCdrRequest:
+      type: object
+      additionalProperties: false
+      required: [cdrId, finalCdrMinor]
+      properties:
+        cdrId:
+          $ref: '#/components/schemas/ExternalRef'
+        finalCdrMinor:
+          type: integer
+          format: int64
+          minimum: 0
+    ReleaseRequest:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          minLength: 3
+          maxLength: 120
+    RefundRequest:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          minLength: 3
+          maxLength: 120
+    ContractWalletResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - walletId
+        - tenantId
+        - contractId
+        - emaid
+        - vehicleRef
+        - driverRef
+        - consentGrantId
+        - mandateId
+        - perTxCapMinor
+        - dailyCapMinor
+        - dailySpentMinor
+        - remainingDailyCapMinor
+        - currency
+        - status
+        - updatedAt
+      properties:
+        walletId:
+          type: string
+        tenantId:
+          type: string
+        contractId:
+          type: string
+        emaid:
+          type: string
+        vehicleRef:
+          type: string
+        driverRef:
+          type: string
+        consentGrantId:
+          type: string
+        mandateId:
+          type: string
+        perTxCapMinor:
+          type: integer
+          format: int64
+        dailyCapMinor:
+          type: integer
+          format: int64
+        dailySpentMinor:
+          type: integer
+          format: int64
+        remainingDailyCapMinor:
+          type: integer
+          format: int64
+        currency:
+          type: string
+        status:
+          $ref: '#/components/schemas/WalletStatus'
+        expiresAt:
+          type: [string, 'null']
+          format: date-time
+        revokedAt:
+          type: [string, 'null']
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    PaymentTransactionResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - paymentId
+        - tenantId
+        - walletId
+        - mandateId
+        - driverRef
+        - preAuthMinor
+        - settledMinor
+        - currency
+        - state
+        - pspReference
+        - dunningRequired
+        - updatedAt
+      properties:
+        paymentId:
+          type: string
+        tenantId:
+          type: string
+        walletId:
+          type: string
+        mandateId:
+          type: string
+        sessionId:
+          type: [string, 'null']
+        cdrId:
+          type: [string, 'null']
+        driverRef:
+          type: string
+        preAuthMinor:
+          type: integer
+          format: int64
+        settledMinor:
+          type: integer
+          format: int64
+        currency:
+          type: string
+        state:
+          $ref: '#/components/schemas/PaymentState'
+        pspReference:
+          type: string
+        dunningRequired:
+          type: boolean
+        compensationReason:
+          type: [string, 'null']
+        updatedAt:
+          type: string
+          format: date-time
+    CloudEventHeadersView:
+      type: object
+      additionalProperties: false
+      required:
+        - ce_id
+        - ce_specversion
+        - ce_type
+        - ce_source
+        - ce_time
+        - ce_subject
+        - traceparent
+        - correlationid
+        - mandateid
+        - dataclass
+        - tenant_id
+      properties:
+        ce_id:
+          type: string
+          format: uuid
+        ce_specversion:
+          type: string
+          const: '1.0'
+        ce_type:
+          type: string
+        ce_source:
+          type: string
+        ce_time:
+          type: string
+          format: date-time
+        ce_subject:
+          type: string
+        traceparent:
+          $ref: '#/components/schemas/Traceparent'
+        correlationid:
+          type: string
+        mandateid:
+          type: string
+        dataclass:
+          type: string
+          const: pseudonymous
+        tenant_id:
+          type: string
+    OutboxEventView:
+      type: object
+      additionalProperties: false
+      required:
+        - topic
+        - partitionKey
+        - eventType
+        - payloadJson
+        - headers
+      properties:
+        topic:
+          type: string
+        partitionKey:
+          type: string
+        eventType:
+          type: string
+        payloadJson:
+          type: string
+        headers:
+          $ref: '#/components/schemas/CloudEventHeadersView'
+    OutboxSnapshotResponse:
+      type: object
+      additionalProperties: false
+      required: [tenantId, events]
+      properties:
+        tenantId:
+          type: string
+        events:
+          type: array
+          items:
+            $ref: '#/components/schemas/OutboxEventView'
+    ProblemDetails:
+      type: object
+      additionalProperties: false
+      required: [type, title, status, code, detail, instance]
+      properties:
+        type:
+          type: string
+          format: uri
+        title:
+          type: string
+        status:
+          type: integer
+        code:
+          type: string
+        detail:
+          type: string
+        instance:
+          type: string
+        requestId:
+          type: [string, 'null']
