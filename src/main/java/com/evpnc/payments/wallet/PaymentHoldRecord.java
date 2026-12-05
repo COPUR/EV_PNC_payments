@@ -1,5 +1,6 @@
 package com.evpnc.payments.wallet;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import java.time.Instant;
 import java.time.LocalDate;
 
@@ -18,7 +19,7 @@ public record PaymentHoldRecord(
     String pspReference,
     boolean dunningRequired,
     String compensationReason,
-    LocalDate occurredDayUtc,
+    @JsonIgnore LocalDate occurredDayUtc,
     Instant updatedAt
 ) {
 }

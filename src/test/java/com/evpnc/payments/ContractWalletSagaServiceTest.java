@@ -222,6 +222,9 @@ class ContractWalletSagaServiceTest {
         service.registerWallet(meta(TENANT_A, "idem-wlt-exp"),
             defaultRegisterCmd("wlt-exp", 10_000L, 25_000L, T0.plusSeconds(300)));
         clock.setInstant(T0.plusSeconds(300));
+        var lateRegisterReplay = service.registerWallet(meta(TENANT_A, "idem-wlt-exp"),
+            defaultRegisterCmd("wlt-exp", 10_000L, 25_000L, T0.plusSeconds(300)));
+        assertTrue(lateRegisterReplay.replayed());
         assertThrows(ConsentRevokedException.class, () -> service.preAuthorize(
             meta(TENANT_A, "idem-pre-expired"),
             "wlt-exp",

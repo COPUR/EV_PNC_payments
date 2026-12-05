@@ -261,7 +261,8 @@ class ContractWalletControllerWebMvcTest {
 
         mockMvc.perform(get("/v1/payments/pay-100").header("X-Tenant-Id", TENANT))
             .andExpect(status().isOk())
-            .andExpect(jsonPath("$.state").value("AUTHORIZED"));
+            .andExpect(jsonPath("$.state").value("AUTHORIZED"))
+            .andExpect(jsonPath("$.occurredDayUtc").doesNotExist());
 
         mockMvc.perform(post("/v1/payments/pay-100/release")
                 .header("X-Tenant-Id", TENANT)

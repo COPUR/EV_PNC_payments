@@ -7,6 +7,8 @@ import com.evpnc.payments.wallet.ContractWalletSagaService.RegisterWalletCommand
 import com.evpnc.payments.wallet.ContractWalletSagaService.ReleaseCommand;
 import com.evpnc.payments.wallet.ContractWalletSagaService.RevokeWalletCommand;
 import com.evpnc.payments.wallet.OutboxEventRecord;
+import com.evpnc.payments.wallet.PaymentHoldRecord;
+import com.evpnc.payments.wallet.SagaPaymentState;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
@@ -97,6 +99,44 @@ public final class PaymentsDtos {
     ) {
         public RefundCommand toCommand() {
             return new RefundCommand(reason);
+        }
+    }
+
+    public record PaymentTransactionResponse(
+        String paymentId,
+        String tenantId,
+        String walletId,
+        String mandateId,
+        String sessionId,
+        String cdrId,
+        String driverRef,
+        long preAuthMinor,
+        long settledMinor,
+        String currency,
+        SagaPaymentState state,
+        String pspReference,
+        boolean dunningRequired,
+        String compensationReason,
+        Instant updatedAt
+    ) {
+        public static PaymentTransactionResponse from(PaymentHoldRecord hold) {
+            return new PaymentTransactionResponse(
+                hold.paymentId(),
+                hold.tenantId(),
+                hold.walletId(),
+                hold.mandateId(),
+                hold.sessionId(),
+                hold.cdrId(),
+                hold.driverRef(),
+                hold.preAuthMinor(),
+                hold.settledMinor(),
+                hold.currency(),
+                hold.state(),
+                hold.pspReference(),
+                hold.dunningRequired(),
+                hold.compensationReason(),
+                hold.updatedAt()
+            );
         }
     }
 

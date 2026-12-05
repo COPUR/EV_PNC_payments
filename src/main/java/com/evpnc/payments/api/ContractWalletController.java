@@ -103,7 +103,7 @@ public class ContractWalletController {
         consumes = MediaType.APPLICATION_JSON_VALUE,
         produces = MediaType.APPLICATION_JSON_VALUE
     )
-    public ResponseEntity<PaymentHoldRecord> preAuthorize(
+    public ResponseEntity<PaymentsDtos.PaymentTransactionResponse> preAuthorize(
         @PathVariable("walletId") String walletId,
         @RequestHeader("X-Tenant-Id") String tenantId,
         @RequestHeader("Idempotency-Key") String idempotencyKey,
@@ -117,11 +117,11 @@ public class ContractWalletController {
         HttpStatus status = outcome.replayed() ? HttpStatus.OK : HttpStatus.CREATED;
         return ResponseEntity.status(status)
             .headers(correlationHeaders(meta.requestId(), meta.traceparent()))
-            .body(outcome.result());
+            .body(PaymentsDtos.PaymentTransactionResponse.from(outcome.result()));
     }
 
     @GetMapping(path = "/payments/{paymentId}", produces = MediaType.APPLICATION_JSON_VALUE)
-    public ResponseEntity<PaymentHoldRecord> getPayment(
+    public ResponseEntity<PaymentsDtos.PaymentTransactionResponse> getPayment(
         @PathVariable("paymentId") String paymentId,
         @RequestHeader("X-Tenant-Id") String tenantId,
         @RequestHeader(value = "X-Request-ID", required = false) String requestId,
@@ -132,7 +132,7 @@ public class ContractWalletController {
         HttpHeaders headers = buildCorrelationHeaders(requestId, traceparent);
         return ResponseEntity.ok()
             .headers(headers)
-            .body(walletService.getPayment(validTenant, validPaymentId));
+            .body(PaymentsDtos.PaymentTransactionResponse.from(walletService.getPayment(validTenant, validPaymentId)));
     }
 
     @PostMapping(
@@ -140,7 +140,7 @@ public class ContractWalletController {
         consumes = MediaType.APPLICATION_JSON_VALUE,
         produces = MediaType.APPLICATION_JSON_VALUE
     )
-    public ResponseEntity<PaymentHoldRecord> captureFromCdr(
+    public ResponseEntity<PaymentsDtos.PaymentTransactionResponse> captureFromCdr(
         @PathVariable("paymentId") String paymentId,
         @RequestHeader("X-Tenant-Id") String tenantId,
         @RequestHeader("Idempotency-Key") String idempotencyKey,
@@ -154,7 +154,7 @@ public class ContractWalletController {
             walletService.captureFromCdr(meta, validPaymentId, body.toCommand());
         return ResponseEntity.ok()
             .headers(correlationHeaders(meta.requestId(), meta.traceparent()))
-            .body(outcome.result());
+            .body(PaymentsDtos.PaymentTransactionResponse.from(outcome.result()));
     }
 
     @PostMapping(
@@ -162,7 +162,7 @@ public class ContractWalletController {
         consumes = MediaType.APPLICATION_JSON_VALUE,
         produces = MediaType.APPLICATION_JSON_VALUE
     )
-    public ResponseEntity<PaymentHoldRecord> releasePreAuthorization(
+    public ResponseEntity<PaymentsDtos.PaymentTransactionResponse> releasePreAuthorization(
         @PathVariable("paymentId") String paymentId,
         @RequestHeader("X-Tenant-Id") String tenantId,
         @RequestHeader("Idempotency-Key") String idempotencyKey,
@@ -176,7 +176,7 @@ public class ContractWalletController {
             walletService.releasePreAuthorization(meta, validPaymentId, body.toCommand());
         return ResponseEntity.ok()
             .headers(correlationHeaders(meta.requestId(), meta.traceparent()))
-            .body(outcome.result());
+            .body(PaymentsDtos.PaymentTransactionResponse.from(outcome.result()));
     }
 
     @PostMapping(
@@ -184,7 +184,7 @@ public class ContractWalletController {
         consumes = MediaType.APPLICATION_JSON_VALUE,
         produces = MediaType.APPLICATION_JSON_VALUE
     )
-    public ResponseEntity<PaymentHoldRecord> refundPayment(
+    public ResponseEntity<PaymentsDtos.PaymentTransactionResponse> refundPayment(
         @PathVariable("paymentId") String paymentId,
         @RequestHeader("X-Tenant-Id") String tenantId,
         @RequestHeader("Idempotency-Key") String idempotencyKey,
@@ -198,7 +198,7 @@ public class ContractWalletController {
             walletService.refundCapturedPayment(meta, validPaymentId, body.toCommand());
         return ResponseEntity.ok()
             .headers(correlationHeaders(meta.requestId(), meta.traceparent()))
-            .body(outcome.result());
+            .body(PaymentsDtos.PaymentTransactionResponse.from(outcome.result()));
     }
 
     @GetMapping(path = "/payments/outbox", produces = MediaType.APPLICATION_JSON_VALUE)

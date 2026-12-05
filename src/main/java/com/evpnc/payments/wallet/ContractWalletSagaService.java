@@ -83,14 +83,14 @@ public class ContractWalletSagaService {
         requireMetadata(meta);
         requireWalletInput(cmd);
         Instant now = clock.instant();
-        if (cmd.expiresAt() != null && !cmd.expiresAt().isAfter(now)) {
-            throw new IllegalArgumentException("expiresAt must be in the future");
-        }
 
         String idemKey = idemScope(meta.tenantId(), "REGISTER", meta.idempotencyKey());
         ContractWalletView replayed = checkReplay(idemKey, cmd, ContractWalletView.class, now);
         if (replayed != null) {
             return new CommandOutcome<>(replayed, true);
+        }
+        if (cmd.expiresAt() != null && !cmd.expiresAt().isAfter(now)) {
+            throw new IllegalArgumentException("expiresAt must be in the future");
         }
 
         String walletKey = tenantKey(meta.tenantId(), cmd.walletId());
