@@ -1,9 +1,19 @@
 spring:
   application:
     name: ev-pnc-payments
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: true
   threads:
     virtual:
       enabled: true
+payments:
+  security:
+    jwt:
+      public-key-pem: ${PAYMENTS_JWT_PUBLIC_KEY_PEM:}
+    mtls:
+      trust-forwarded-headers: false
+      trusted-proxy-ips: []
 management:
   endpoint:
     health:
