@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import org.junit.jupiter.api.Test;
 
 class PaymentSagaServiceTest {
+
     @Test
     void authorizeCaptureAndRefundIdempotentlyEmitCanonicalOutboxEvents() {
         PaymentSagaService svc = new PaymentSagaService();
@@ -28,5 +29,20 @@ class PaymentSagaServiceTest {
         PaymentSagaService svc = new PaymentSagaService();
         svc.authorize("pay-200", "drv-2", 10000L, "TRY");
         assertThrows(IllegalArgumentException.class, () -> svc.captureFromCdr("pay-200", 15000L));
+        assertThrows(IllegalArgumentException.class, () -> svc.captureFromCdr("pay-200", -1L));
+    }
+
+    @Test
+    void rejectsInvalidInputsAndIllegalTransitions() {
+        PaymentSagaService svc = new PaymentSagaService();
+        assertThrows(IllegalArgumentException.class, () -> svc.authorize(null, "drv-3", 1000L, "TRY"));
+        assertThrows(IllegalArgumentException.class, () -> svc.authorize(" ", "drv-3", 1000L, "TRY"));
+        assertThrows(IllegalArgumentException.class, () -> svc.authorize("pay-300", "drv-3", 0L, "TRY"));
+
+        assertThrows(IllegalStateException.class, () -> svc.captureFromCdr("missing", 100L));
+        assertThrows(IllegalStateException.class, () -> svc.refund("missing"));
+
+        svc.authorize("pay-300", "drv-3", 5000L, "TRY");
+        assertThrows(IllegalStateException.class, () -> svc.refund("pay-300"));
     }
 }

@@ -1,5 +1,6 @@
 plugins {
     id 'java'
+    id 'jacoco'
     id 'org.springframework.boot' version '4.1.2'
     id 'io.spring.dependency-management' version '1.1.7'
 }
@@ -20,11 +21,115 @@ repositories {
 
 dependencies {
     implementation 'org.springframework.boot:spring-boot-starter-actuator'
+    implementation 'org.springframework.boot:spring-boot-starter-jdbc'
+    implementation 'org.springframework.boot:spring-boot-starter-kafka'
     implementation 'org.springframework.boot:spring-boot-starter-webmvc'
+    runtimeOnly 'org.postgresql:postgresql'
+
+    testImplementation 'org.springframework.boot:spring-boot-starter-jdbc-test'
+    testImplementation 'org.springframework.boot:spring-boot-starter-kafka-test'
     testImplementation 'org.springframework.boot:spring-boot-starter-webmvc-test'
+    testImplementation 'org.springframework.boot:spring-boot-testcontainers'
+    testImplementation 'org.testcontainers:testcontainers-junit-jupiter'
+    testImplementation 'org.testcontainers:testcontainers-kafka'
+    testImplementation 'org.testcontainers:testcontainers-postgresql'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.release.set(25)
+    options.compilerArgs.addAll(['-Xlint:all', '-Werror'])
+}
+
+jacoco {
+    toolVersion = '0.8.16'
 }
 
 tasks.named('test') {
     useJUnitPlatform()
+    finalizedBy tasks.named('jacocoTestReport')
+}
+
+tasks.named('jacocoTestReport') {
+    dependsOn tasks.named('test')
+    reports {
+        xml.required = true
+        html.required = true
+    }
+    classDirectories.setFrom(files(classDirectories.files.collect {
+        fileTree(dir: it, exclude: ['**/*Application.class'])
+    }))
+
+    def xmlReportFile = reports.xml.outputLocation.asFile
+    doLast {
+        File xmlFile = xmlReportFile.get()
+        if (!xmlFile.exists()) {
+            logger.warn('JaCoCo XML report not found at {}', xmlFile)
+            return
+        }
+        def dbf = javax.xml.parsers.DocumentBuilderFactory.newInstance()
+        dbf.setFeature('http://apache.org/xml/features/disallow-doctype-decl', false)
+        dbf.setFeature('http://apache.org/xml/features/nonvalidating/load-external-dtd', false)
+        dbf.setFeature('http://xml.org/sax/features/external-general-entities', false)
+        dbf.setFeature('http://xml.org/sax/features/external-parameter-entities', false)
+        def doc = dbf.newDocumentBuilder().parse(xmlFile)
+        def counters = [:]
+        def children = doc.documentElement.childNodes
+        for (int i = 0; i < children.length; i++) {
+            def node = children.item(i)
+            if (node.nodeName == 'counter') {
+                String type = node.attributes.getNamedItem('type').nodeValue
+                int covered = node.attributes.getNamedItem('covered').nodeValue.toInteger()
+                int missed = node.attributes.getNamedItem('missed').nodeValue.toInteger()
+                int total = covered + missed
+                double pct = total > 0 ? (covered * 100.0d) / total : 100.0d
+                counters[type] = [pct: pct, covered: covered, total: total]
+            }
+        }
+        def defaultCounter = [pct: 100.0d, covered: 0, total: 0]
+        def line = counters['LINE'] ?: defaultCounter
+        def branch = counters['BRANCH'] ?: defaultCounter
+        def instruction = counters['INSTRUCTION'] ?: defaultCounter
+        String summaryLine = String.format(
+            Locale.ROOT,
+            'JaCoCo Coverage Summary: LINE %.2f%% (%d/%d), BRANCH %.2f%% (%d/%d), INSTRUCTION %.2f%% (%d/%d) [gate >= 85.00%%]',
+            line.pct, line.covered, line.total,
+            branch.pct, branch.covered, branch.total,
+            instruction.pct, instruction.covered, instruction.total
+        )
+        logger.lifecycle(summaryLine)
+        String stepSummaryPath = System.getenv('GITHUB_STEP_SUMMARY')
+        if (stepSummaryPath != null && !stepSummaryPath.isBlank()) {
+            File summaryFile = new File(stepSummaryPath)
+            summaryFile.append(
+                "\n### JaCoCo Coverage (`EV_PNC_payments`)\n\n" +
+                "| Metric | Covered | Total | Coverage | Gate |\n" +
+                "|---|---:|---:|---:|---:|\n" +
+                String.format(Locale.ROOT, "| Line | %d | %d | **%.2f%%** | >= 85.00%% |\n", line.covered, line.total, line.pct) +
+                String.format(Locale.ROOT, "| Branch | %d | %d | %.2f%% | info |\n", branch.covered, branch.total, branch.pct) +
+                String.format(Locale.ROOT, "| Instruction | %d | %d | %.2f%% | info |\n\n", instruction.covered, instruction.total, instruction.pct),
+                'UTF-8'
+            )
+        }
+    }
+}
+
+tasks.named('jacocoTestCoverageVerification') {
+    dependsOn tasks.named('jacocoTestReport')
+    classDirectories.setFrom(files(classDirectories.files.collect {
+        fileTree(dir: it, exclude: ['**/*Application.class'])
+    }))
+    violationRules {
+        rule {
+            limit {
+                counter = 'LINE'
+                value = 'COVEREDRATIO'
+                minimum = 0.85
+            }
+        }
+    }
+}
+
+tasks.named('check') {
+    dependsOn tasks.named('jacocoTestCoverageVerification')
 }

@@ -4,6 +4,24 @@ spring:
   threads:
     virtual:
       enabled: true
+  sql:
+    init:
+      mode: never
+  kafka:
+    consumer:
+      group-id: ev-pnc-payments
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    producer:
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      properties:
+        enable.idempotence: true
+payments:
+  saga:
+    outbox-publish-timeout-ms: 5000
 management:
   endpoint:
     health:
