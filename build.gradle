@@ -37,6 +37,7 @@ dependencies {
 }
 
 tasks.withType(JavaCompile).configureEach {
+    // Bytecode target 25 aligns with Dockerfile (eclipse-temurin:25-jre-alpine) and JaCoCo 0.8.16 support.
     options.release.set(25)
     options.compilerArgs.addAll(['-Xlint:all', '-Werror'])
 }
@@ -55,47 +56,66 @@ tasks.named('jacocoTestReport') {
     reports {
         xml.required = true
         html.required = true
+        csv.required = true
     }
     classDirectories.setFrom(files(classDirectories.files.collect {
         fileTree(dir: it, exclude: ['**/*Application.class'])
     }))
 
-    def xmlReportFile = reports.xml.outputLocation.asFile
+    def csvReportFile = reports.csv.outputLocation.asFile
     doLast {
-        File xmlFile = xmlReportFile.get()
-        if (!xmlFile.exists()) {
-            logger.warn('JaCoCo XML report not found at {}', xmlFile)
+        File csvFile = csvReportFile.get()
+        if (!csvFile.exists()) {
+            logger.warn('JaCoCo CSV report not found at {}', csvFile)
             return
         }
-        def dbf = javax.xml.parsers.DocumentBuilderFactory.newInstance()
-        dbf.setFeature('http://apache.org/xml/features/disallow-doctype-decl', false)
-        dbf.setFeature('http://apache.org/xml/features/nonvalidating/load-external-dtd', false)
-        dbf.setFeature('http://xml.org/sax/features/external-general-entities', false)
-        dbf.setFeature('http://xml.org/sax/features/external-parameter-entities', false)
-        def doc = dbf.newDocumentBuilder().parse(xmlFile)
-        def counters = [:]
-        def children = doc.documentElement.childNodes
-        for (int i = 0; i < children.length; i++) {
-            def node = children.item(i)
-            if (node.nodeName == 'counter') {
-                String type = node.attributes.getNamedItem('type').nodeValue
-                int covered = node.attributes.getNamedItem('covered').nodeValue.toInteger()
-                int missed = node.attributes.getNamedItem('missed').nodeValue.toInteger()
-                int total = covered + missed
-                double pct = total > 0 ? (covered * 100.0d) / total : 100.0d
-                counters[type] = [pct: pct, covered: covered, total: total]
+        List<String> lines = csvFile.readLines('UTF-8').findAll { !it.isBlank() }
+        if (lines.size() <= 1) {
+            logger.warn('JaCoCo CSV report at {} contains no class rows', csvFile)
+            return
+        }
+        List<String> header = lines[0].split(',').collect { it.trim() }
+        int instMissedIdx = header.indexOf('INSTRUCTION_MISSED')
+        int instCoveredIdx = header.indexOf('INSTRUCTION_COVERED')
+        int branchMissedIdx = header.indexOf('BRANCH_MISSED')
+        int branchCoveredIdx = header.indexOf('BRANCH_COVERED')
+        int lineMissedIdx = header.indexOf('LINE_MISSED')
+        int lineCoveredIdx = header.indexOf('LINE_COVERED')
+        if ([instMissedIdx, instCoveredIdx, branchMissedIdx, branchCoveredIdx, lineMissedIdx, lineCoveredIdx].any { it < 0 }) {
+            throw new GradleException("Unexpected JaCoCo CSV header in ${csvFile}: ${lines[0]}")
+        }
+
+        int instMissed = 0
+        int instCovered = 0
+        int branchMissed = 0
+        int branchCovered = 0
+        int lineMissed = 0
+        int lineCovered = 0
+        lines.drop(1).each { String row ->
+            String[] cols = row.split(',')
+            if (cols.length >= header.size()) {
+                instMissed += cols[instMissedIdx].trim().toInteger()
+                instCovered += cols[instCoveredIdx].trim().toInteger()
+                branchMissed += cols[branchMissedIdx].trim().toInteger()
+                branchCovered += cols[branchCoveredIdx].trim().toInteger()
+                lineMissed += cols[lineMissedIdx].trim().toInteger()
+                lineCovered += cols[lineCoveredIdx].trim().toInteger()
             }
         }
-        def defaultCounter = [pct: 100.0d, covered: 0, total: 0]
-        def line = counters['LINE'] ?: defaultCounter
-        def branch = counters['BRANCH'] ?: defaultCounter
-        def instruction = counters['INSTRUCTION'] ?: defaultCounter
+
+        int lineTotal = lineCovered + lineMissed
+        int branchTotal = branchCovered + branchMissed
+        int instTotal = instCovered + instMissed
+        double linePct = lineTotal > 0 ? (lineCovered * 100.0d) / lineTotal : 100.0d
+        double branchPct = branchTotal > 0 ? (branchCovered * 100.0d) / branchTotal : 100.0d
+        double instPct = instTotal > 0 ? (instCovered * 100.0d) / instTotal : 100.0d
+
         String summaryLine = String.format(
             Locale.ROOT,
             'JaCoCo Coverage Summary: LINE %.2f%% (%d/%d), BRANCH %.2f%% (%d/%d), INSTRUCTION %.2f%% (%d/%d) [gate >= 85.00%%]',
-            line.pct, line.covered, line.total,
-            branch.pct, branch.covered, branch.total,
-            instruction.pct, instruction.covered, instruction.total
+            linePct, lineCovered, lineTotal,
+            branchPct, branchCovered, branchTotal,
+            instPct, instCovered, instTotal
         )
         logger.lifecycle(summaryLine)
         String stepSummaryPath = System.getenv('GITHUB_STEP_SUMMARY')
@@ -105,9 +125,9 @@ tasks.named('jacocoTestReport') {
                 "\n### JaCoCo Coverage (`EV_PNC_payments`)\n\n" +
                 "| Metric | Covered | Total | Coverage | Gate |\n" +
                 "|---|---:|---:|---:|---:|\n" +
-                String.format(Locale.ROOT, "| Line | %d | %d | **%.2f%%** | >= 85.00%% |\n", line.covered, line.total, line.pct) +
-                String.format(Locale.ROOT, "| Branch | %d | %d | %.2f%% | info |\n", branch.covered, branch.total, branch.pct) +
-                String.format(Locale.ROOT, "| Instruction | %d | %d | %.2f%% | info |\n\n", instruction.covered, instruction.total, instruction.pct),
+                String.format(Locale.ROOT, "| Line | %d | %d | **%.2f%%** | >= 85.00%% |\n", lineCovered, lineTotal, linePct) +
+                String.format(Locale.ROOT, "| Branch | %d | %d | %.2f%% | info |\n", branchCovered, branchTotal, branchPct) +
+                String.format(Locale.ROOT, "| Instruction | %d | %d | %.2f%% | info |\n\n", instCovered, instTotal, instPct),
                 'UTF-8'
             )
         }

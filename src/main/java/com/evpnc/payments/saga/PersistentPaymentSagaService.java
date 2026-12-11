@@ -6,6 +6,7 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -37,22 +38,24 @@ public class PersistentPaymentSagaService {
         this.objectMapper = objectMapper;
     }
 
+    /**
+     * Atomically creates a payment saga row and AUTHORIZED outbox event using PostgreSQL ON CONFLICT idempotency.
+     * The PSP pre-authorization call runs last inside the transaction so PSP failures roll back both tables cleanly;
+     * commit-time retries rely on {@code paymentId} as the PSP idempotency key per ADR-0011.
+     */
     @Transactional
     public PaymentSagaRecord authorize(String paymentId, String driverRef, long preAuthMinor, String currency) {
         if (isBlank(paymentId) || isBlank(driverRef) || isBlank(currency) || preAuthMinor <= 0L) {
             throw new IllegalArgumentException("Invalid payment authorization input");
         }
-        Optional<PaymentSagaRecord> existing = findByIdForUpdate(paymentId);
-        if (existing.isPresent()) {
-            return existing.get();
-        }
         Instant now = Instant.now();
-        jdbcTemplate.update(
+        int inserted = jdbcTemplate.update(
             """
             INSERT INTO payment_saga (
                 payment_id, driver_ref, pre_auth_minor, captured_minor,
                 currency, state, psp_capture_cnt, updated_at
             ) VALUES (?, ?, ?, NULL, ?, ?, 0, ?)
+            ON CONFLICT (payment_id) DO NOTHING
             """,
             paymentId,
             driverRef,
@@ -61,6 +64,10 @@ public class PersistentPaymentSagaService {
             PaymentState.AUTHORIZED.name(),
             Timestamp.from(now)
         );
+        if (inserted == 0) {
+            return findByIdForUpdate(paymentId)
+                .orElseThrow(() -> new IllegalStateException("Unknown paymentId: " + paymentId));
+        }
         insertOutboxEvent(paymentId, driverRef, PaymentState.AUTHORIZED, preAuthMinor, currency, now);
         pspGateway.preAuthorize(paymentId, driverRef, preAuthMinor, currency);
         return new PaymentSagaRecord(
@@ -114,13 +121,14 @@ public class PersistentPaymentSagaService {
             """
             UPDATE payment_saga
             SET captured_minor = ?, state = ?, psp_capture_cnt = ?, updated_at = ?
-            WHERE payment_id = ?
+            WHERE payment_id = ? AND state = ?
             """,
             finalCdrMinor,
             PaymentState.CAPTURED.name(),
             newCaptureCount,
             Timestamp.from(now),
-            paymentId
+            paymentId,
+            PaymentState.AUTHORIZED.name()
         );
         insertOutboxEvent(
             paymentId,
@@ -156,17 +164,21 @@ public class PersistentPaymentSagaService {
         if (current.state() != PaymentState.CAPTURED) {
             throw new IllegalStateException("Only CAPTURED payments can be refunded");
         }
-        long refundMinor = current.capturedMinor() != null ? current.capturedMinor() : current.preAuthMinor();
+        long refundMinor = Objects.requireNonNull(
+            current.capturedMinor(),
+            "CAPTURED payment missing capturedMinor"
+        );
         Instant now = Instant.now();
         jdbcTemplate.update(
             """
             UPDATE payment_saga
             SET state = ?, updated_at = ?
-            WHERE payment_id = ?
+            WHERE payment_id = ? AND state = ?
             """,
             PaymentState.REFUNDED.name(),
             Timestamp.from(now),
-            paymentId
+            paymentId,
+            PaymentState.CAPTURED.name()
         );
         insertOutboxEvent(paymentId, current.driverRef(), PaymentState.REFUNDED, refundMinor, current.currency(), now);
         pspGateway.refund(paymentId, refundMinor, current.currency());
@@ -203,7 +215,7 @@ public class PersistentPaymentSagaService {
                    minor_amount, currency, payload, status, attempts, created_at, published_at
             FROM payment_outbox
             WHERE partition_key = ?
-            ORDER BY created_at ASC, event_id ASC
+            ORDER BY seq ASC
             """,
             this::mapOutboxEvent,
             paymentId

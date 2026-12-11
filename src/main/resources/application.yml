@@ -11,6 +11,7 @@ spring:
     consumer:
       group-id: ev-pnc-payments
       auto-offset-reset: earliest
+      enable-auto-commit: false
       key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
       value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
     producer:
@@ -22,6 +23,11 @@ spring:
 payments:
   saga:
     outbox-publish-timeout-ms: 5000
+    outbox-poll-delay-ms: 1000
+    outbox-batch-size: 100
+    kafka:
+      topic-partitions: 1
+      topic-replicas: 1
 management:
   endpoint:
     health:

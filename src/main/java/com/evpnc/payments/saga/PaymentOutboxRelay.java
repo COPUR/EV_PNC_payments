@@ -8,6 +8,7 @@ import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.header.internals.RecordHeader;
 import org.slf4j.Logger;
@@ -15,10 +16,14 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
- * Relays pending PostgreSQL outbox events to Kafka with CloudEvents headers and marks them published only after ack.
+ * Relays pending PostgreSQL outbox events to Kafka with CloudEvents headers using
+ * {@code FOR UPDATE SKIP LOCKED} for multi-instance safety and scheduled post-outage recovery.
  */
 @Service
 public class PaymentOutboxRelay {
@@ -32,35 +37,76 @@ public class PaymentOutboxRelay {
 
     private static final Logger LOG = LoggerFactory.getLogger(PaymentOutboxRelay.class);
 
+    private enum RelayStep {
+        PUBLISHED,
+        EMPTY,
+        FAILED
+    }
+
     private final JdbcTemplate jdbcTemplate;
     private final KafkaTemplate<String, String> kafkaTemplate;
+    private final TransactionTemplate transactionTemplate;
     private final long publishTimeoutMillis;
+    private final int batchSize;
+    private final ReentrantLock relayLock = new ReentrantLock();
 
     public PaymentOutboxRelay(
         JdbcTemplate jdbcTemplate,
         KafkaTemplate<String, String> kafkaTemplate,
-        @Value("${payments.saga.outbox-publish-timeout-ms:5000}") long publishTimeoutMillis
+        PlatformTransactionManager transactionManager,
+        @Value("${payments.saga.outbox-publish-timeout-ms:5000}") long publishTimeoutMillis,
+        @Value("${payments.saga.outbox-batch-size:100}") int batchSize
     ) {
         this.jdbcTemplate = jdbcTemplate;
         this.kafkaTemplate = kafkaTemplate;
-        this.publishTimeoutMillis = publishTimeoutMillis;
+        this.transactionTemplate = new TransactionTemplate(transactionManager);
+        this.publishTimeoutMillis = Math.max(1L, publishTimeoutMillis);
+        this.batchSize = Math.max(1, batchSize);
     }
 
-    public synchronized int relayPending() {
-        List<OutboxEventRecord> pending = jdbcTemplate.query(
-            """
-            SELECT event_id, topic, partition_key, event_type, payment_state,
-                   minor_amount, currency, payload, status, attempts, created_at, published_at
-            FROM payment_outbox
-            WHERE status = ?
-            ORDER BY created_at ASC, event_id ASC
-            """,
-            this::mapOutboxEvent,
-            PersistentPaymentSagaService.OUTBOX_STATUS_PENDING
-        );
+    @Scheduled(fixedDelayString = "${payments.saga.outbox-poll-delay-ms:1000}")
+    public void scheduledRelayPending() {
+        relayPending();
+    }
 
-        int published = 0;
-        for (OutboxEventRecord event : pending) {
+    public int relayPending() {
+        relayLock.lock();
+        try {
+            int published = 0;
+            for (int i = 0; i < batchSize; i++) {
+                RelayStep step = relayNextPending();
+                if (step == RelayStep.PUBLISHED) {
+                    published++;
+                } else {
+                    break;
+                }
+            }
+            return published;
+        } finally {
+            relayLock.unlock();
+        }
+    }
+
+    private RelayStep relayNextPending() {
+        RelayStep result = transactionTemplate.execute(status -> {
+            List<OutboxEventRecord> rows = jdbcTemplate.query(
+                """
+                SELECT event_id, topic, partition_key, event_type, payment_state,
+                       minor_amount, currency, payload, status, attempts, created_at, published_at
+                FROM payment_outbox
+                WHERE status = ?
+                ORDER BY seq ASC
+                FOR UPDATE SKIP LOCKED
+                LIMIT 1
+                """,
+                this::mapOutboxEvent,
+                PersistentPaymentSagaService.OUTBOX_STATUS_PENDING
+            );
+            if (rows.isEmpty()) {
+                return RelayStep.EMPTY;
+            }
+
+            OutboxEventRecord event = rows.getFirst();
             ProducerRecord<String, String> record = new ProducerRecord<>(
                 event.topic(),
                 event.partitionKey(),
@@ -85,12 +131,12 @@ public class PaymentOutboxRelay {
                     event.eventId(),
                     PersistentPaymentSagaService.OUTBOX_STATUS_PENDING
                 );
-                published++;
+                return RelayStep.PUBLISHED;
             } catch (InterruptedException ex) {
                 Thread.currentThread().interrupt();
                 incrementAttempts(event.eventId());
                 LOG.warn("Interrupted while relaying outbox event {}", event.eventId(), ex);
-                break;
+                return RelayStep.FAILED;
             } catch (Exception ex) {
                 incrementAttempts(event.eventId());
                 LOG.warn(
@@ -98,10 +144,10 @@ public class PaymentOutboxRelay {
                     event.eventId(),
                     ex
                 );
-                break;
+                return RelayStep.FAILED;
             }
-        }
-        return published;
+        });
+        return result != null ? result : RelayStep.EMPTY;
     }
 
     private void incrementAttempts(String eventId) {

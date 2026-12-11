@@ -34,6 +34,7 @@ import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.header.Header;
 import org.apache.kafka.common.header.internals.RecordHeader;
 import org.apache.kafka.common.serialization.StringDeserializer;
@@ -109,6 +110,7 @@ class PaymentSagaPostgresKafkaIntegrationTest {
         registry.add("spring.kafka.consumer.properties.reconnect.backoff.max.ms", () -> "500");
         registry.add("spring.kafka.consumer.properties.metadata.max.age.ms", () -> "2000");
         registry.add("payments.saga.outbox-publish-timeout-ms", () -> "3500");
+        registry.add("payments.saga.outbox-poll-delay-ms", () -> "500");
     }
 
     @BeforeEach
@@ -157,8 +159,8 @@ class PaymentSagaPostgresKafkaIntegrationTest {
         assertEquals(PaymentState.REFUNDED, refunded2.state());
         assertEquals(1, pspGateway.refundCount("pay-atomic-1"));
 
-        int published = outboxRelay.relayPending();
-        assertTrue(published >= 3);
+        outboxRelay.relayPending();
+        awaitUntil(Duration.ofSeconds(15), () -> sagaService.countPendingOutboxEvents() == 0L);
         List<OutboxEventRecord> outbox = sagaService.findOutboxEvents("pay-atomic-1");
         assertEquals(3, outbox.size());
         for (OutboxEventRecord event : outbox) {
@@ -168,12 +170,9 @@ class PaymentSagaPostgresKafkaIntegrationTest {
 
         List<ConsumerRecord<String, String>> kafkaEvents = consumeStateEventsFor("pay-atomic-1", 3);
         assertEquals(3, kafkaEvents.size());
-        List<PaymentState> observedStates = kafkaEvents.stream()
-            .map(rec -> objectMapper.readValue(rec.value(), PaymentStateChangedPayload.class).state())
-            .toList();
         assertEquals(
             List.of(PaymentState.AUTHORIZED, PaymentState.CAPTURED, PaymentState.REFUNDED),
-            observedStates
+            stateSequence(kafkaEvents)
         );
         for (ConsumerRecord<String, String> rec : kafkaEvents) {
             assertEquals("1.0", headerValue(rec, PaymentOutboxRelay.HEADER_CE_SPECVERSION));
@@ -205,7 +204,7 @@ class PaymentSagaPostgresKafkaIntegrationTest {
                 .map(rec -> rec.state() == PaymentState.CAPTURED)
                 .orElse(false)
         );
-        outboxRelay.relayPending();
+        awaitUntil(Duration.ofSeconds(15), () -> sagaService.countPendingOutboxEvents() == 0L);
 
         PaymentSagaRecord record = sagaService.findById("pay-dup-1").orElseThrow();
         assertEquals(PaymentState.CAPTURED, record.state());
@@ -220,11 +219,7 @@ class PaymentSagaPostgresKafkaIntegrationTest {
         assertEquals(PersistentPaymentSagaService.OUTBOX_STATUS_PUBLISHED, outbox.get(1).status());
 
         List<ConsumerRecord<String, String>> kafkaEvents = consumeStateEventsFor("pay-dup-1", 2);
-        long capturedEventCount = kafkaEvents.stream()
-            .map(rec -> objectMapper.readValue(rec.value(), PaymentStateChangedPayload.class).state())
-            .filter(state -> state == PaymentState.CAPTURED)
-            .count();
-        assertEquals(1L, capturedEventCount);
+        assertEquals(List.of(PaymentState.AUTHORIZED, PaymentState.CAPTURED), stateSequence(kafkaEvents));
     }
 
     @Test
@@ -260,10 +255,8 @@ class PaymentSagaPostgresKafkaIntegrationTest {
             ensureKafkaBrokerRunning();
         }
 
-        awaitUntil(Duration.ofSeconds(45), () -> {
-            outboxRelay.relayPending();
-            return sagaService.countPendingOutboxEvents() == 0L;
-        });
+        // Scheduled outbox poller automatically drains rows created during the broker outage.
+        awaitUntil(Duration.ofSeconds(45), () -> sagaService.countPendingOutboxEvents() == 0L);
 
         List<OutboxEventRecord> relayedOutageRows = sagaService.findOutboxEvents("pay-during-outage");
         assertEquals(2, relayedOutageRows.size());
@@ -273,7 +266,6 @@ class PaymentSagaPostgresKafkaIntegrationTest {
         }
 
         sagaService.authorize("pay-post-restart", "drv-r-3", 35000L, "TRY");
-        outboxRelay.relayPending();
         sendCdrEvent("ce-outage-1", "pay-during-outage", 41000L);
         sendCdrEvent("ce-outage-dup-after-restart", "pay-during-outage", 41000L);
         sendCdrEvent("ce-post-restart-1", "pay-post-restart", 19500L);
@@ -284,10 +276,12 @@ class PaymentSagaPostgresKafkaIntegrationTest {
                 .map(rec -> rec.state() == PaymentState.CAPTURED)
                 .orElse(false)
         );
-        awaitUntil(Duration.ofSeconds(15), () -> {
-            outboxRelay.relayPending();
-            return sagaService.countPendingOutboxEvents() == 0L;
-        });
+        awaitUntil(Duration.ofSeconds(15), () -> sagaService.countPendingOutboxEvents() == 0L);
+
+        PaymentSagaRecord preRestartSaga = sagaService.findById("pay-pre-restart").orElseThrow();
+        assertEquals(PaymentState.CAPTURED, preRestartSaga.state());
+        assertEquals(1, preRestartSaga.pspCaptureCount());
+        assertEquals(1, pspGateway.captureCount("pay-pre-restart"));
 
         PaymentSagaRecord outageSaga = sagaService.findById("pay-during-outage").orElseThrow();
         assertEquals(PaymentState.CAPTURED, outageSaga.state());
@@ -298,11 +292,13 @@ class PaymentSagaPostgresKafkaIntegrationTest {
         PaymentSagaRecord postRestartSaga = sagaService.findById("pay-post-restart").orElseThrow();
         assertEquals(PaymentState.CAPTURED, postRestartSaga.state());
         assertEquals(19500L, postRestartSaga.capturedMinor());
+        assertEquals(1, postRestartSaga.pspCaptureCount());
         assertEquals(1, pspGateway.captureCount("pay-post-restart"));
 
-        assertEquals(2, consumeStateEventsFor("pay-pre-restart", 2).size());
-        assertEquals(2, consumeStateEventsFor("pay-during-outage", 2).size());
-        assertEquals(2, consumeStateEventsFor("pay-post-restart", 2).size());
+        List<PaymentState> expectedFlow = List.of(PaymentState.AUTHORIZED, PaymentState.CAPTURED);
+        assertEquals(expectedFlow, stateSequence(consumeStateEventsFor("pay-pre-restart", 2)));
+        assertEquals(expectedFlow, stateSequence(consumeStateEventsFor("pay-during-outage", 2)));
+        assertEquals(expectedFlow, stateSequence(consumeStateEventsFor("pay-post-restart", 2)));
     }
 
     @Test
@@ -373,16 +369,43 @@ class PaymentSagaPostgresKafkaIntegrationTest {
         Instant deadline = Instant.now().plusSeconds(30L);
         try (KafkaConsumer<String, String> consumer = new KafkaConsumer<>(props)) {
             consumer.subscribe(Collections.singletonList(PaymentSagaMessagingConfig.TOPIC_PAYMENT_STATE_CHANGED));
-            while (Instant.now().isBefore(deadline) && matched.size() < expectedCount) {
+            while (Instant.now().isBefore(deadline)) {
                 ConsumerRecords<String, String> records = consumer.poll(Duration.ofMillis(300L));
                 for (ConsumerRecord<String, String> record : records) {
                     if (paymentId.equals(record.key())) {
                         matched.add(record);
                     }
                 }
+                Set<TopicPartition> assignment = consumer.assignment();
+                if (matched.size() >= expectedCount && !assignment.isEmpty() && caughtUpToEnd(consumer, assignment)) {
+                    ConsumerRecords<String, String> trailing = consumer.poll(Duration.ofMillis(300L));
+                    for (ConsumerRecord<String, String> record : trailing) {
+                        if (paymentId.equals(record.key())) {
+                            matched.add(record);
+                        }
+                    }
+                    break;
+                }
             }
         }
         return matched;
+    }
+
+    private List<PaymentState> stateSequence(List<ConsumerRecord<String, String>> records) {
+        return records.stream()
+            .map(rec -> objectMapper.readValue(rec.value(), PaymentStateChangedPayload.class).state())
+            .toList();
+    }
+
+    private static boolean caughtUpToEnd(KafkaConsumer<String, String> consumer, Set<TopicPartition> assignment) {
+        Map<TopicPartition, Long> endOffsets = consumer.endOffsets(assignment);
+        for (TopicPartition partition : assignment) {
+            long endOffset = endOffsets.getOrDefault(partition, 0L);
+            if (consumer.position(partition) < endOffset) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private void ensureKafkaBrokerRunning() {
