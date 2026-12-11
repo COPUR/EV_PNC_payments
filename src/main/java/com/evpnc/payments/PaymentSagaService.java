@@ -14,8 +14,10 @@ import org.springframework.stereotype.Service;
 @Service
 public class PaymentSagaService {
     public enum PaymentState { AUTHORIZED, CAPTURED, REFUNDED }
-    public record PaymentRecord(String paymentId, String driverRef, long minorAmount, String currency, PaymentState state, Instant updatedAt) {}
-    public record OutboxEvent(String topic, String partitionKey, PaymentState state, long minorAmount, Instant occurredAt) {}
+    public record PaymentRecord(String paymentId, String driverRef, long minorAmount, String currency,
+            PaymentState state, Instant updatedAt) {}
+    public record OutboxEvent(String topic, String partitionKey, PaymentState state,
+            long minorAmount, Instant occurredAt) {}
 
     private final Map<String, PaymentRecord> store = new ConcurrentHashMap<>();
     private final List<OutboxEvent> outbox = new CopyOnWriteArrayList<>();
@@ -25,8 +27,10 @@ public class PaymentSagaService {
             throw new IllegalArgumentException("Invalid payment authorization input");
         }
         return store.computeIfAbsent(paymentId, id -> {
-            PaymentRecord rec = new PaymentRecord(id, driverRef, preAuthMinor, currency, PaymentState.AUTHORIZED, Instant.now());
-            outbox.add(new OutboxEvent("ev.payment.payment-state-changed.v1", id, PaymentState.AUTHORIZED, preAuthMinor, rec.updatedAt()));
+            PaymentRecord rec = new PaymentRecord(
+                    id, driverRef, preAuthMinor, currency, PaymentState.AUTHORIZED, Instant.now());
+            outbox.add(new OutboxEvent("ev.payment.payment-state-changed.v1", id,
+                    PaymentState.AUTHORIZED, preAuthMinor, rec.updatedAt()));
             return rec;
         });
     }
@@ -42,9 +46,11 @@ public class PaymentSagaService {
         if (finalCdrMinor < 0 || finalCdrMinor > cur.minorAmount()) {
             throw new IllegalArgumentException("Capture amount exceeds pre-authorization");
         }
-        PaymentRecord updated = new PaymentRecord(cur.paymentId(), cur.driverRef(), finalCdrMinor, cur.currency(), PaymentState.CAPTURED, Instant.now());
+        PaymentRecord updated = new PaymentRecord(cur.paymentId(), cur.driverRef(), finalCdrMinor,
+                cur.currency(), PaymentState.CAPTURED, Instant.now());
         store.put(paymentId, updated);
-        outbox.add(new OutboxEvent("ev.payment.payment-state-changed.v1", paymentId, PaymentState.CAPTURED, finalCdrMinor, updated.updatedAt()));
+        outbox.add(new OutboxEvent("ev.payment.payment-state-changed.v1", paymentId,
+                PaymentState.CAPTURED, finalCdrMinor, updated.updatedAt()));
         return updated;
     }
 
@@ -53,9 +59,11 @@ public class PaymentSagaService {
         if (cur == null || cur.state() != PaymentState.CAPTURED) {
             throw new IllegalStateException("Only CAPTURED payments can be refunded");
         }
-        PaymentRecord updated = new PaymentRecord(cur.paymentId(), cur.driverRef(), cur.minorAmount(), cur.currency(), PaymentState.REFUNDED, Instant.now());
+        PaymentRecord updated = new PaymentRecord(cur.paymentId(), cur.driverRef(), cur.minorAmount(),
+                cur.currency(), PaymentState.REFUNDED, Instant.now());
         store.put(paymentId, updated);
-        outbox.add(new OutboxEvent("ev.payment.payment-state-changed.v1", paymentId, PaymentState.REFUNDED, cur.minorAmount(), updated.updatedAt()));
+        outbox.add(new OutboxEvent("ev.payment.payment-state-changed.v1", paymentId,
+                PaymentState.REFUNDED, cur.minorAmount(), updated.updatedAt()));
         return updated;
     }
 

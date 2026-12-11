@@ -1,0 +1,13 @@
+# EV_PNC_payments Cumulative Regression Manifest (MVP-4)
+# Format: <id> | <command_or_suite> | <PASS|FAIL|SKIP>
+
+[mvp4]
+EV-J4-CAPTURE | ./gradlew clean check --no-daemon | PASS
+
+[payments-cumulative-suites]
+PaymentSagaServiceTest | PASS
+CumulativeRegressionManifestTest | PASS
+SecurityAuthTest | PASS
+PaymentControllerIntegrationTest | PASS
+OutboxAndPspUnitTest | PASS
+PostgresRepositoriesTest | PASS

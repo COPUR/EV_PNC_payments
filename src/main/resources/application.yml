@@ -1,11 +1,18 @@
+server: { address: "${SERVER_ADDRESS:0.0.0.0}", port: "${SERVER_PORT:8080}", shutdown: graceful, forward-headers-strategy: framework }
 spring:
-  application:
-    name: ev-pnc-payments
-  threads:
-    virtual:
-      enabled: true
+  application.name: ev-pnc-payments
+  lifecycle.timeout-per-shutdown-phase: 15s
+  threads.virtual.enabled: true
 management:
-  endpoint:
-    health:
-      probes:
-        enabled: true
+  endpoint.health.probes.enabled: true
+  health: { livenessstate.enabled: true, readinessstate.enabled: true }
+  endpoints.web.exposure.include: health,info,metrics
+payments:
+  app: { env-profile: "${ENV_PROFILE:local}", public-base-url: "${PUBLIC_BASE_URL:}" }
+  auth: { enabled: "${CON_AUTH_ENABLED:true}", jwks-uri: "${CON_OIDC_JWKS_URI:}", issuer-uri: "${CON_OIDC_ISSUER_URI:}", audience: "${CON_OIDC_AUDIENCE:evpnc-consent-decision}", clock-skew-seconds: "${CON_OIDC_CLOCK_SKEW_SECONDS:60}" }
+  storage: { database-url: "${DATABASE_URL:}", database-user: "${DATABASE_USER:}", database-password: "${DATABASE_PASSWORD:}", database-required: "${DATABASE_REQUIRED:false}" }
+  psp: { mode: "${CON_PSP_ADAPTER_MODE:dry-run}", fault-injection-enabled: "${CON_PSP_FAULT_INJECTION_ENABLED:false}", retry-backoff-ms: "${CON_PSP_RETRY_BACKOFF_MS:25}", max-capture-attempts: "${CON_PSP_MAX_CAPTURE_ATTEMPTS:3}", live-base-url: "${CON_PSP_LIVE_BASE_URL:}", live-api-key: "${CON_PSP_LIVE_API_KEY:}" }
+  wallet: { daily-spend-cap-minor: "${CON_DAILY_SPEND_CAP_MINOR:150000}", spend-timezone: "${CON_SPEND_TIMEZONE:Europe/Istanbul}" }
+  clients: { decision-base-url: "${CON_DECISION_BASE_URL:}", allow-blank-decision-for-test: "${CON_ALLOW_BLANK_DECISION_FOR_TEST:false}", invoicing-base-url: "${CON_INVOICING_BASE_URL:}", timeout-ms: "${CON_HTTP_CLIENT_TIMEOUT_MS:3000}" }
+  kafka: { bootstrap-servers: "${CON_KAFKA_BOOTSTRAP_SERVERS:}", client-id: "${CON_KAFKA_CLIENT_ID:con-payments-outbox}", topics.payment-state-changed: "${CON_KAFKA_TOPIC_PAYMENT_STATE_CHANGED:ev.payment.payment-state-changed.v1}", max-block-ms: "${CON_KAFKA_MAX_BLOCK_MS:800}", request-timeout-ms: "${CON_KAFKA_REQUEST_TIMEOUT_MS:700}", delivery-timeout-ms: "${CON_KAFKA_DELIVERY_TIMEOUT_MS:1000}", socket-setup-timeout-ms: "${CON_KAFKA_SOCKET_SETUP_TIMEOUT_MS:700}" }
+  outbox: { relay-enabled: "${CON_OUTBOX_RELAY_ENABLED:false}", relay-producers: "${CON_OUTBOX_RELAY_PRODUCERS:payments}", poll-interval-ms: "${CON_OUTBOX_POLL_INTERVAL_MS:500}", batch-size: "${CON_OUTBOX_BATCH_SIZE:20}", lease-seconds: "${CON_OUTBOX_LEASE_SECONDS:10}", retry-delay-ms: "${CON_OUTBOX_RETRY_DELAY_MS:500}", max-retry-delay-ms: "${CON_OUTBOX_MAX_RETRY_DELAY_MS:5000}", max-attempts: "${CON_OUTBOX_MAX_ATTEMPTS:0}", retention-hours: "${CON_OUTBOX_RETENTION_HOURS:168}", tail-scan-limit: "${CON_OUTBOX_TAIL_SCAN_LIMIT:200}" }
