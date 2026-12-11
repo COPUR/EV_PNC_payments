@@ -1,5 +1,6 @@
 plugins {
     id 'java'
+    id 'jacoco'
     id 'org.springframework.boot' version '4.1.2'
     id 'io.spring.dependency-management' version '1.1.7'
 }
@@ -20,11 +21,135 @@ repositories {
 
 dependencies {
     implementation 'org.springframework.boot:spring-boot-starter-actuator'
+    implementation 'org.springframework.boot:spring-boot-starter-jdbc'
+    implementation 'org.springframework.boot:spring-boot-starter-kafka'
     implementation 'org.springframework.boot:spring-boot-starter-webmvc'
+    runtimeOnly 'org.postgresql:postgresql'
+
+    testImplementation 'org.springframework.boot:spring-boot-starter-jdbc-test'
+    testImplementation 'org.springframework.boot:spring-boot-starter-kafka-test'
     testImplementation 'org.springframework.boot:spring-boot-starter-webmvc-test'
+    testImplementation 'org.springframework.boot:spring-boot-testcontainers'
+    testImplementation 'org.testcontainers:testcontainers-junit-jupiter'
+    testImplementation 'org.testcontainers:testcontainers-kafka'
+    testImplementation 'org.testcontainers:testcontainers-postgresql'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    // Bytecode target 25 aligns with Dockerfile (eclipse-temurin:25-jre-alpine) and JaCoCo 0.8.16 support.
+    options.release.set(25)
+    options.compilerArgs.addAll(['-Xlint:all', '-Werror'])
+}
+
+jacoco {
+    toolVersion = '0.8.16'
 }
 
 tasks.named('test') {
     useJUnitPlatform()
+    finalizedBy tasks.named('jacocoTestReport')
+}
+
+tasks.named('jacocoTestReport') {
+    dependsOn tasks.named('test')
+    reports {
+        xml.required = true
+        html.required = true
+        csv.required = true
+    }
+    classDirectories.setFrom(files(classDirectories.files.collect {
+        fileTree(dir: it, exclude: ['**/*Application.class'])
+    }))
+
+    def csvReportFile = reports.csv.outputLocation.asFile
+    doLast {
+        File csvFile = csvReportFile.get()
+        if (!csvFile.exists()) {
+            logger.warn('JaCoCo CSV report not found at {}', csvFile)
+            return
+        }
+        List<String> lines = csvFile.readLines('UTF-8').findAll { !it.isBlank() }
+        if (lines.size() <= 1) {
+            logger.warn('JaCoCo CSV report at {} contains no class rows', csvFile)
+            return
+        }
+        List<String> header = lines[0].split(',').collect { it.trim() }
+        int instMissedIdx = header.indexOf('INSTRUCTION_MISSED')
+        int instCoveredIdx = header.indexOf('INSTRUCTION_COVERED')
+        int branchMissedIdx = header.indexOf('BRANCH_MISSED')
+        int branchCoveredIdx = header.indexOf('BRANCH_COVERED')
+        int lineMissedIdx = header.indexOf('LINE_MISSED')
+        int lineCoveredIdx = header.indexOf('LINE_COVERED')
+        if ([instMissedIdx, instCoveredIdx, branchMissedIdx, branchCoveredIdx, lineMissedIdx, lineCoveredIdx].any { it < 0 }) {
+            throw new GradleException("Unexpected JaCoCo CSV header in ${csvFile}: ${lines[0]}")
+        }
+
+        int instMissed = 0
+        int instCovered = 0
+        int branchMissed = 0
+        int branchCovered = 0
+        int lineMissed = 0
+        int lineCovered = 0
+        lines.drop(1).each { String row ->
+            String[] cols = row.split(',')
+            if (cols.length >= header.size()) {
+                instMissed += cols[instMissedIdx].trim().toInteger()
+                instCovered += cols[instCoveredIdx].trim().toInteger()
+                branchMissed += cols[branchMissedIdx].trim().toInteger()
+                branchCovered += cols[branchCoveredIdx].trim().toInteger()
+                lineMissed += cols[lineMissedIdx].trim().toInteger()
+                lineCovered += cols[lineCoveredIdx].trim().toInteger()
+            }
+        }
+
+        int lineTotal = lineCovered + lineMissed
+        int branchTotal = branchCovered + branchMissed
+        int instTotal = instCovered + instMissed
+        double linePct = lineTotal > 0 ? (lineCovered * 100.0d) / lineTotal : 100.0d
+        double branchPct = branchTotal > 0 ? (branchCovered * 100.0d) / branchTotal : 100.0d
+        double instPct = instTotal > 0 ? (instCovered * 100.0d) / instTotal : 100.0d
+
+        String summaryLine = String.format(
+            Locale.ROOT,
+            'JaCoCo Coverage Summary: LINE %.2f%% (%d/%d), BRANCH %.2f%% (%d/%d), INSTRUCTION %.2f%% (%d/%d) [gate >= 85.00%%]',
+            linePct, lineCovered, lineTotal,
+            branchPct, branchCovered, branchTotal,
+            instPct, instCovered, instTotal
+        )
+        logger.lifecycle(summaryLine)
+        String stepSummaryPath = System.getenv('GITHUB_STEP_SUMMARY')
+        if (stepSummaryPath != null && !stepSummaryPath.isBlank()) {
+            File summaryFile = new File(stepSummaryPath)
+            summaryFile.append(
+                "\n### JaCoCo Coverage (`EV_PNC_payments`)\n\n" +
+                "| Metric | Covered | Total | Coverage | Gate |\n" +
+                "|---|---:|---:|---:|---:|\n" +
+                String.format(Locale.ROOT, "| Line | %d | %d | **%.2f%%** | >= 85.00%% |\n", lineCovered, lineTotal, linePct) +
+                String.format(Locale.ROOT, "| Branch | %d | %d | %.2f%% | info |\n", branchCovered, branchTotal, branchPct) +
+                String.format(Locale.ROOT, "| Instruction | %d | %d | %.2f%% | info |\n\n", instCovered, instTotal, instPct),
+                'UTF-8'
+            )
+        }
+    }
+}
+
+tasks.named('jacocoTestCoverageVerification') {
+    dependsOn tasks.named('jacocoTestReport')
+    classDirectories.setFrom(files(classDirectories.files.collect {
+        fileTree(dir: it, exclude: ['**/*Application.class'])
+    }))
+    violationRules {
+        rule {
+            limit {
+                counter = 'LINE'
+                value = 'COVEREDRATIO'
+                minimum = 0.85
+            }
+        }
+    }
+}
+
+tasks.named('check') {
+    dependsOn tasks.named('jacocoTestCoverageVerification')
 }
