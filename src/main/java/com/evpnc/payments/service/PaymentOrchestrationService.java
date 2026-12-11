@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
@@ -69,12 +70,8 @@ public class PaymentOrchestrationService {
         String cur = normCur(req.currency()); String payId = (req.paymentId() == null || req.paymentId().isBlank())
                 ? "pay_" + UUID.randomUUID() : reqPat(req.paymentId().trim(), REF_P, "paymentId");
         String idem = (idemHdr != null && !idemHdr.isBlank()) ? idemHdr.trim() : payId;
-        var replay = payRepo.findByIdempotencyKey(tenant, idem).or(() -> payRepo.findByPaymentId(tenant, payId));
-        if (replay.isPresent()) { var ex = replay.get();
-            if (!ex.driverRef().equals(drv) || !ex.emaid().equals(emaid) || !ex.currency().equals(cur)
-                    || (req.preAuthMinor() != null && ex.preAuthMinor() != req.preAuthMinor())) {
-                throw err(HttpStatus.CONFLICT, "IDEMPOTENCY_CONFLICT", "Conflicting authorize"); }
-            return new AuthorizeResult(toResp(ex, "ACCEPTED", true), false); }
+        var fastReplay = findAuthorizeReplay(tenant, idem, payId, drv, emaid, cur, req);
+        if (fastReplay.isPresent()) { return fastReplay.get(); }
         String corr = (corrHdr == null || corrHdr.isBlank()) ? "corr-" + UUID.randomUUID() : corrHdr.trim();
         if (!clients.isConsentAllowed(tenant, drv, req.hubId(), req.purposeCode(), authHdr, corr, trace)) {
             throw new PaymentApiException(HttpStatus.FORBIDDEN, "CONSENT_DENIED", "Consent denied", "BLOCKED"); }
@@ -83,6 +80,8 @@ public class PaymentOrchestrationService {
         long cap = req.dailyCapMinor() == null ? defaultCap : req.dailyCapMinor();
         LocalDate today = LocalDate.now(clock.withZone(spendZone));
         return withDriverLock(tenant, drv, () -> {
+            var lockedReplay = findAuthorizeReplay(tenant, idem, payId, drv, emaid, cur, req);
+            if (lockedReplay.isPresent()) { return lockedReplay.get(); }
             long spent = payRepo.getSpentToday(tenant, drv, today, cur);
             long preAuth = req.preAuthMinor() == null ? Math.max(0L, cap - spent) : req.preAuthMinor();
             if (req.preAuthMinor() != null && preAuth <= 0L) {
@@ -102,12 +101,27 @@ public class PaymentOrchestrationService {
                     payRepo.insertAuthorization(rec); enqueueEvent(rec, preAuth, corr, trace, now); return rec;
                 }), "ACCEPTED", false), true);
             } catch (RuntimeException ex) {
+                if (ex instanceof PaymentApiException pae && ("PAYMENT_ALREADY_EXISTS".equals(pae.code())
+                        || "UNIQUE_CONFLICT".equals(pae.code()))) {
+                    var dupReplay = findAuthorizeReplay(tenant, idem, payId, drv, emaid, cur, req);
+                    if (dupReplay.isPresent()) { return dupReplay.get(); }
+                    throw ex;
+                }
                 try { psp.release(new PaymentProviderPort.ReleaseCommand(tenant, payId, payId, preAuth, cur)); }
                 catch (RuntimeException relEx) { log.error("PreAuth release compensation failed payId={}: {}",
                         payId, relEx.getMessage()); }
                 throw ex;
             }
         }); }
+    private Optional<AuthorizeResult> findAuthorizeReplay(String tenant, String idem, String payId, String drv,
+            String emaid, String cur, PaymentDtos.AuthorizePaymentRequest req) {
+        var replay = payRepo.findByIdempotencyKey(tenant, idem).or(() -> payRepo.findByPaymentId(tenant, payId));
+        if (replay.isEmpty()) { return Optional.empty(); }
+        var ex = replay.get();
+        if (!ex.driverRef().equals(drv) || !ex.emaid().equals(emaid) || !ex.currency().equals(cur)
+                || (req.preAuthMinor() != null && ex.preAuthMinor() != req.preAuthMinor())) {
+            throw err(HttpStatus.CONFLICT, "IDEMPOTENCY_CONFLICT", "Conflicting authorize"); }
+        return Optional.of(new AuthorizeResult(toResp(ex, "ACCEPTED", true), false)); }
     public PaymentDtos.PaymentResponse captureCdr(String tenantId, String corrHdr, String trace,
             String authHdr, PaymentDtos.CaptureCdrRequest req) { String tenant = normTenant(tenantId);
         if (req == null) { throw PaymentApiException.bad("REQUEST_BODY_MISSING", "Body required"); }

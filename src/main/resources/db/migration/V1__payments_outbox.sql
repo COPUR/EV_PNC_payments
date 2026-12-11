@@ -20,9 +20,6 @@ CREATE TABLE IF NOT EXISTS public.driver_daily_spend (
     spent_minor BIGINT NOT NULL DEFAULT 0 CHECK (spent_minor >= 0),
     daily_cap_minor BIGINT NOT NULL DEFAULT 150000 CHECK (daily_cap_minor >= 0),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (tenant_id, driver_ref, spend_date, currency));
-ALTER TABLE public.driver_daily_spend ADD COLUMN IF NOT EXISTS currency CHAR(3) NOT NULL DEFAULT 'TRY';
-ALTER TABLE public.driver_daily_spend DROP CONSTRAINT IF EXISTS driver_daily_spend_pkey;
-ALTER TABLE public.driver_daily_spend ADD PRIMARY KEY (tenant_id, driver_ref, spend_date, currency);
 CREATE TABLE IF NOT EXISTS public.payment_outbox_events (
     outbox_id UUID PRIMARY KEY, sequence_no BIGSERIAL NOT NULL, producer_service VARCHAR(64) NOT NULL DEFAULT 'payments' CHECK (producer_service = 'payments'),
     tenant_id VARCHAR(64) NOT NULL, aggregate_type VARCHAR(64) NOT NULL CHECK (aggregate_type = 'PAYMENT'), aggregate_id VARCHAR(128) NOT NULL, aggregate_version BIGINT NOT NULL DEFAULT 1 CHECK (aggregate_version >= 1),

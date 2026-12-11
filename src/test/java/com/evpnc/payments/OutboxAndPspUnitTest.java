@@ -168,5 +168,61 @@ class OutboxAndPspUnitTest {
                         1000L, "TRY", "TIMEOUT_ONCE"))).status().value());
         assertEquals(409, assertThrows(PaymentApiException.class, () -> svcRetry.captureCdr("t1", "c1", null, null,
                 new com.evpnc.payments.api.PaymentDtos.CaptureCdrRequest("p-ret", "cdr-ret", "d1", null, null,
-                        900L, "TRY", null))).status().value()); }
+                        900L, "TRY", null))).status().value());
+        releases.set(0);
+        AtomicInteger preAuths = new AtomicInteger();
+        PaymentProviderPort spyAuthPsp = new DryRunPspAdapter("dry-run", "local", false, "", "") {
+            @Override public PreAuthResult preAuthorize(PreAuthCommand c) {
+                preAuths.incrementAndGet(); return super.preAuthorize(c); }
+            @Override public ReleaseResult release(ReleaseCommand c) {
+                releases.incrementAndGet(); return super.release(c); }
+        };
+        var reqDup = new com.evpnc.payments.api.PaymentDtos.AuthorizePaymentRequest(
+                "p-dup", "d1", "c1", "E1", null, null, 1000L, "TRY", null);
+        var dupAuthRepo = new InMemoryPaymentRepository() {
+            @Override public synchronized PaymentAuthRecord insertAuthorization(PaymentAuthRecord r) {
+                throw new PaymentApiException(org.springframework.http.HttpStatus.CONFLICT,
+                        "PAYMENT_ALREADY_EXISTS", "Already exists"); }
+        };
+        var svcDup = new PaymentOrchestrationService(dupAuthRepo, repo, spyAuthPsp,
+                new PaymentIntegrationClients("", "", om, 500L, true), om, CLK, null, "", 150000L, "", 1, 1L, 0);
+        assertEquals(409, assertThrows(PaymentApiException.class, () -> svcDup.authorize(
+                "t1", "ik-dup", "c1", null, null, reqDup)).status().value());
+        assertEquals(0, releases.get());
+        var uniqCommitRepo = new InMemoryPaymentRepository() {
+            @Override public synchronized PaymentAuthRecord insertAuthorization(PaymentAuthRecord r) {
+                super.insertAuthorization(r);
+                throw new PaymentApiException(org.springframework.http.HttpStatus.CONFLICT, "UNIQUE_CONFLICT", "dup");
+            }
+        };
+        var svcUniq = new PaymentOrchestrationService(uniqCommitRepo, repo, spyAuthPsp,
+                new PaymentIntegrationClients("", "", om, 500L, true), om, CLK, null, "", 150000L, "", 1, 1L, 0);
+        var uniqRes = svcUniq.authorize("t1", "ik-uniq", "c1", null, null, reqDup);
+        assertFalse(uniqRes.created()); assertTrue(uniqRes.response().idempotentReplay());
+        assertEquals(0, releases.get());
+        var failAuthRepo = new InMemoryPaymentRepository() {
+            @Override public synchronized PaymentAuthRecord insertAuthorization(PaymentAuthRecord r) {
+                throw new IllegalStateException("Simulated auth DB fail"); }
+        };
+        var svcFailAuth = new PaymentOrchestrationService(failAuthRepo, repo, spyAuthPsp,
+                new PaymentIntegrationClients("", "", om, 500L, true), om, CLK, null, "", 150000L, "", 1, 1L, 0);
+        assertThrows(IllegalStateException.class, () -> svcFailAuth.authorize(
+                "t1", "ik-fail", "c1", null, null, reqDup));
+        assertEquals(1, releases.get());
+        preAuths.set(0);
+        AtomicInteger keyCalls = new AtomicInteger();
+        var committed = new PaymentRepository.PaymentAuthRecord("t1", "p-dup", "d1", "c1", "E1", 1000L, null,
+                "TRY", null, 0, com.evpnc.payments.api.PaymentDtos.PaymentState.AUTHORIZED, "ik-lock", null, 1L,
+                CLK.instant(), CLK.instant());
+        var lockedHitRepo = new InMemoryPaymentRepository() {
+            @Override public synchronized java.util.Optional<PaymentAuthRecord> findByIdempotencyKey(
+                    String t, String ik) {
+                return keyCalls.getAndIncrement() == 0
+                        ? java.util.Optional.empty() : java.util.Optional.of(committed); }
+        };
+        var svcLocked = new PaymentOrchestrationService(lockedHitRepo, repo, spyAuthPsp,
+                new PaymentIntegrationClients("", "", om, 500L, true), om, CLK, null, "", 150000L, "", 1, 1L, 0);
+        var lockRes = svcLocked.authorize("t1", "ik-lock", "c1", null, null, reqDup);
+        assertFalse(lockRes.created()); assertTrue(lockRes.response().idempotentReplay());
+        assertEquals(0, preAuths.get()); }
 }
